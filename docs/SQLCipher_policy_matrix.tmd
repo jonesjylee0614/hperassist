@@ -1,0 +1,483 @@
+下面给你三份“可直接开工”的规格：
+
+1. **SQLCipher 表结构 + 字段级加密策略（L0–L3）**
+2. **Oplog payload schema + 同步 API（push/pull/ack/compaction）**
+3. **Policy Matrix 默认规则表（security_level × action × tool_risk）**
+
+我按“实现优先、可演进、少返工”写。
+
+---
+
+# 1) SQLCipher 表结构与字段级加密策略（L0–L3）
+
+## 1.1 加密总原则
+
+* **SQLCipher 负责“库级静态加密”**（数据库文件落盘即密文）
+* **应用层负责“字段级与分级隔离”**（防止：不同安全级别混用、外发控制困难、未来密钥轮换困难）
+* **内容（content）永远应用层加密**，不要依赖仅库级加密
+* **派生可重算**：embedding、分类、摘要等允许重建；但涉及隐私的摘要/实体默认也加密
+
+## 1.2 密钥体系（落地可用）
+
+* `MK`：Master Key（仅用于包裹其他 key；存 DPAPI/TPM）
+* `DEK_L0..DEK_L3`：每个安全级别一个数据密钥
+* `entry_key = HKDF(DEK_Lx, entry_id || “entry”)`
+* `field_key = HKDF(entry_key, “content”/“summary”/“entities”...)`
+
+加密算法建议：`XChaCha20-Poly1305`（nonce 管理更稳）或 `AES-256-GCM`。
+
+## 1.3 表结构（DDL 级别，SQLite/SQLCipher）
+
+> 说明：SQLCipher 仍是 SQLite；下面是标准 SQLite DDL。
+
+### (A) entries：原始输入（强一致、核心）
+
+```sql
+CREATE TABLE entries (
+  id              TEXT PRIMARY KEY,          -- ULID/UUID
+  created_at      INTEGER NOT NULL,          -- epoch ms
+  updated_at      INTEGER NOT NULL,
+  security_level  INTEGER NOT NULL,          -- 0..3
+  source          TEXT NOT NULL,             -- keyboard/voice/ocr/clip/import
+  device_id       TEXT NOT NULL,
+  project_id      TEXT,                      -- 可空
+  -- 应用层密文：永不存明文
+  content_cipher  BLOB NOT NULL,
+  content_nonce   BLOB NOT NULL,
+  content_aad     BLOB,                      -- 可选：绑定元数据
+  content_hash    BLOB NOT NULL,             -- 32 bytes，用于去重
+  -- 状态/软删除
+  is_deleted      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX idx_entries_created ON entries(created_at);
+CREATE INDEX idx_entries_updated ON entries(updated_at);
+CREATE INDEX idx_entries_level   ON entries(security_level);
+CREATE INDEX idx_entries_hash    ON entries(content_hash);
+```
+
+**字段级加密策略**
+
+* `content_cipher/nonce/aad`：按 `DEK_Lx` 派生 entry_key 加密（L0–L3 都加密）
+* `project_id`：L0/L1 可明文；L2/L3 建议改为 `project_id_cipher`（或只用弱关联 tags）
+
+---
+
+### (B) entry_derived：AI 派生（可重算）
+
+```sql
+CREATE TABLE entry_derived (
+  entry_id        TEXT PRIMARY KEY REFERENCES entries(id),
+  derived_ver     INTEGER NOT NULL,          -- 方便重算升级
+  type            TEXT,                      -- task/thought/journal/knowledge/emotion
+  confidence      REAL,
+  lang            TEXT,
+  sentiment       REAL,
+  -- 隐私敏感字段建议应用层加密（尤其 L2/L3）
+  summary_cipher  BLOB,
+  summary_nonce   BLOB,
+  entities_cipher BLOB,
+  entities_nonce  BLOB,
+  -- 轻量可明文的 topic（对 L2/L3 可置空）
+  topic           TEXT
+);
+```
+
+**字段级加密策略**
+
+* `summary/entities`：L0 可不加密（仍在 SQLCipher 内），但建议统一加密减少分支；L2/L3 必须加密
+* `type/topic`：L2/L3 可置空或用泛化标签（降低侧信道）
+
+---
+
+### (C) entry_links：弱关系（追加）
+
+```sql
+CREATE TABLE entry_links (
+  id              TEXT PRIMARY KEY,
+  from_entry_id   TEXT NOT NULL REFERENCES entries(id),
+  to_entry_id     TEXT NOT NULL REFERENCES entries(id),
+  relation_type   TEXT NOT NULL,             -- related/followup/duplicate/caused_by
+  weight          REAL NOT NULL DEFAULT 1.0,
+  created_at      INTEGER NOT NULL
+);
+
+CREATE INDEX idx_links_from ON entry_links(from_entry_id);
+CREATE INDEX idx_links_to   ON entry_links(to_entry_id);
+```
+
+**策略**
+
+* link 本身通常不含隐私原文，可不字段加密；但 L3 仍不参与同步（由 policy 控制）
+
+---
+
+### (D) tasks：任务状态（强一致）
+
+```sql
+CREATE TABLE tasks (
+  id              TEXT PRIMARY KEY,
+  entry_id        TEXT REFERENCES entries(id),
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  status          TEXT NOT NULL,             -- todo/doing/done/cancel
+  due_at          INTEGER,
+  scheduled_at    INTEGER,
+  priority        INTEGER NOT NULL DEFAULT 0,
+  estimate_min    INTEGER,
+  -- 可选：任务标题密文（避免从 task 表泄露）
+  title_cipher    BLOB,
+  title_nonce     BLOB
+);
+
+CREATE INDEX idx_tasks_status ON tasks(status);
+CREATE INDEX idx_tasks_due    ON tasks(due_at);
+```
+
+**策略**
+
+* L2/L3 的 task title 必须加密；L0/L1 可明文或统一加密
+
+---
+
+### (E) blobs：附件引用
+
+```sql
+CREATE TABLE blobs (
+  hash            BLOB PRIMARY KEY,          -- 32 bytes
+  rel_path        TEXT NOT NULL,             -- blobs/aa/bb/<hash>
+  mime            TEXT,
+  size            INTEGER NOT NULL,
+  created_at      INTEGER NOT NULL,
+  security_level  INTEGER NOT NULL,
+  -- L2/L3 可选：文件本体二次加密的信息
+  blob_cipher_alg TEXT,
+  blob_key_wrap   BLOB
+);
+
+CREATE INDEX idx_blobs_level ON blobs(security_level);
+```
+
+---
+
+### (F) audit_log：审计（不可缺）
+
+```sql
+CREATE TABLE audit_log (
+  id              TEXT PRIMARY KEY,
+  ts              INTEGER NOT NULL,
+  actor           TEXT NOT NULL,             -- user/system/agent
+  action          TEXT NOT NULL,             -- view/export/send_to_llm/tool_call/sync
+  target_type     TEXT,
+  target_id       TEXT,
+  security_level  INTEGER,
+  detail_json     TEXT                        -- 不要写敏感明文；可写hash/摘要
+);
+
+CREATE INDEX idx_audit_ts ON audit_log(ts);
+```
+
+---
+
+### (G) oplog：同步核心
+
+```sql
+CREATE TABLE oplog (
+  op_id           TEXT PRIMARY KEY,          -- ULID (time-sortable)
+  ts              INTEGER NOT NULL,
+  device_id       TEXT NOT NULL,
+  seq             INTEGER NOT NULL,          -- per-device monotonic
+  object_type     TEXT NOT NULL,             -- entry/derived/link/task/blob/policy
+  object_id       TEXT NOT NULL,
+  op_type         TEXT NOT NULL,             -- upsert/delete/tombstone
+  payload_cipher  BLOB NOT NULL,
+  payload_nonce   BLOB NOT NULL,
+  payload_hash    BLOB NOT NULL,             -- 32 bytes
+  security_level  INTEGER NOT NULL,
+  -- 同步状态
+  acked_upto      INTEGER DEFAULT 0
+);
+
+CREATE UNIQUE INDEX idx_oplog_devseq ON oplog(device_id, seq);
+CREATE INDEX idx_oplog_ts ON oplog(ts);
+```
+
+**关键点**
+
+* oplog payload 永远密文（E2EE）；服务端盲存储
+* L3（Air-gapped）原则上不写入“可同步”oplog（或标记不同 sync channel）
+
+---
+
+# 2) Oplog payload schema + 同步 API
+
+## 2.1 payload schema（版本化 JSON）
+
+oplog 的 `payload` 是 **JSON 序列化后加密**（CBOR 也可）。统一 Envelope：
+
+```json
+{
+  "v": 1,
+  "object_type": "entry",
+  "object_id": "01J...ULID",
+  "op_type": "upsert",
+  "security_level": 1,
+  "ts": 1760000000000,
+  "body": { ... }
+}
+```
+
+### 2.1.1 Entry upsert body
+
+```json
+{
+  "id": "01J...",
+  "created_at": 1760000000000,
+  "updated_at": 1760000001000,
+  "source": "keyboard",
+  "project_id": "p1", 
+  "content_cipher": "<base64>",
+  "content_nonce": "<base64>",
+  "content_hash": "<base64>"
+}
+```
+
+### 2.1.2 Task upsert body
+
+```json
+{
+  "id": "t1",
+  "entry_id": "01J...",
+  "updated_at": 1760000002000,
+  "status": "doing",
+  "due_at": null,
+  "priority": 1,
+  "title_cipher": "<base64>",
+  "title_nonce": "<base64>"
+}
+```
+
+### 2.1.3 Delete / Tombstone
+
+```json
+{
+  "id": "01J...",
+  "deleted_at": 1760000003000,
+  "reason": "user_delete"
+}
+```
+
+## 2.2 同步 API（REST 示例；gRPC 同理）
+
+### Auth
+
+* `POST /v1/auth/login` → access_token, device_id
+* `POST /v1/devices/register`（首次设备）
+
+### Push：上传本地 oplog
+
+`POST /v1/sync/push`
+Request:
+
+```json
+{
+  "device_id": "d1",
+  "since_seq": 120, 
+  "ops": [
+    {
+      "op_id": "01J...",
+      "seq": 121,
+      "ts": 1760000000000,
+      "object_type": "entry",
+      "object_id": "01J...",
+      "op_type": "upsert",
+      "security_level": 1,
+      "payload_cipher": "<b64>",
+      "payload_nonce": "<b64>",
+      "payload_hash": "<b64>"
+    }
+  ]
+}
+```
+
+Response:
+
+```json
+{
+  "accepted": ["01J..."],
+  "rejected": [{"op_id":"01J...","reason":"hash_mismatch"}],
+  "server_seen_seq": 121
+}
+```
+
+### Pull：拉取其他设备产生的 oplog
+
+`POST /v1/sync/pull`
+Request:
+
+```json
+{
+  "device_id": "d1",
+  "cursor": {"global_ts": 1760000000000, "op_id":"01J..."},
+  "limit": 500
+}
+```
+
+Response:
+
+```json
+{
+  "ops": [ ...same op shape... ],
+  "next_cursor": {"global_ts": 1760000010000, "op_id":"01J..."},
+  "has_more": true
+}
+```
+
+### Ack：确认已应用到本地（用于服务端 compaction）
+
+`POST /v1/sync/ack`
+Request:
+
+```json
+{
+  "device_id": "d1",
+  "acked": [
+    {"source_device_id":"d2","seq_upto": 880}
+  ]
+}
+```
+
+### Compaction：服务端合并/裁剪（可选后台任务 + 客户端触发）
+
+`POST /v1/sync/compaction/request`
+Request:
+
+```json
+{
+  "device_id":"d1",
+  "strategy":"keep_last_n_versions",
+  "n": 3
+}
+```
+
+Response:
+
+```json
+{
+  "job_id":"c1",
+  "status":"queued"
+}
+```
+
+## 2.3 Compaction 规则（建议）
+
+* 仅对 **可重算对象**（derived、links） aggressive compaction
+* entry/task 保留完整历史或最少保留 tombstone
+* compaction 前提：所有设备都 ack 到某个水位（否则不能删）
+
+---
+
+# 3) Policy Matrix 默认规则表（security_level × action × tool_risk）
+
+## 3.1 维度定义
+
+### security_level
+
+* L0 Public
+* L1 Personal
+* L2 Secret
+* L3 Air-gapped
+
+### action（最小集合）
+
+* `STORE_LOCAL`
+* `SYNC_CLOUD`
+* `SEND_TO_LLM`
+* `EXPORT`
+* `COPY_TO_CLIPBOARD`
+* `TOOL_CALL`（Agent 调工具）
+* `AUTO_RUN`（无人值守自动执行）
+* `NOTIFY`（推送提醒到其他端）
+
+### tool_risk（仅对 TOOL_CALL/AUTO_RUN）
+
+* R0 None（纯计算/本地解析）
+* R1 Read-only（读文件/读日历/读网页）
+* R2 Write-local（写本地文件/改本地配置）
+* R3 External-comm（发消息/发邮件/发HTTP请求）
+* R4 Irreversible（删除、转账、发布、对外承诺类）
+
+---
+
+## 3.2 默认规则（可直接实现为表驱动）
+
+### L0 Public
+
+* STORE_LOCAL: Allow
+* SYNC_CLOUD: Allow
+* SEND_TO_LLM: Allow（最小上下文）
+* EXPORT: Allow
+* CLIPBOARD: Allow
+* TOOL_CALL: Allow R0–R3（R4 需确认）
+* AUTO_RUN: Allow R0–R2（R3/R4 禁止）
+* NOTIFY: Allow
+
+### L1 Personal
+
+* STORE_LOCAL: Allow
+* SYNC_CLOUD: Allow（E2EE）
+* SEND_TO_LLM: Allow（默认裁剪/摘要；禁止附带其他 L2/L3 上下文）
+* EXPORT: Allow（提示风险）
+* CLIPBOARD: Allow（提示风险）
+* TOOL_CALL: Allow R0–R2；R3 需确认；R4 禁止
+* AUTO_RUN: Allow R0–R1；R2 需确认；R3/R4 禁止
+* NOTIFY: Allow（不带敏感明文）
+
+### L2 Secret
+
+* STORE_LOCAL: Allow
+* SYNC_CLOUD: Allow（E2EE，默认开启；可被用户关闭）
+* SEND_TO_LLM: Deny（默认）；Allow only with explicit per-entry grant + redaction
+* EXPORT: Allow only with explicit confirm + watermark（建议）
+* CLIPBOARD: Deny（默认）；可临时允许 60s
+* TOOL_CALL: Allow R0–R1；R2 需确认；R3/R4 禁止
+* AUTO_RUN: Deny（默认）；可白名单极少 R0
+* NOTIFY: Allow only metadata（不含明文/摘要）
+
+### L3 Air-gapped
+
+* STORE_LOCAL: Allow
+* SYNC_CLOUD: Deny
+* SEND_TO_LLM: Deny
+* EXPORT: Allow (local only) + 强确认
+* CLIPBOARD: Deny（默认）
+* TOOL_CALL: Allow R0–R1（且仅本地资源）；R2/R3/R4 禁止
+* AUTO_RUN: Deny
+* NOTIFY: Deny（跨端）
+
+---
+
+## 3.3 授权机制（务必做）
+
+对 L2 的例外必须可追溯：
+
+* `grant_id`, `entry_id`, `scope`（send_to_llm/tool_call）
+* `expires_at`
+* `approved_by`（user）
+* 写入 audit_log
+
+---
+
+# 你可以直接落地的实现方式（建议）
+
+* **数据库中存 policy_matrix**（可更新），运行时加载到内存
+* 对每次动作做 `PolicyCheck(security_level, action, tool_risk, context)` → allow/deny/require_confirm/require_grant
+* 所有 allow/deny 都写 audit（至少 hash + 决策原因码）
+
+---
+
+如果你要继续往“工程可交付”推进，我建议下一步我直接给：
+
+* 一份 **policy_matrix 的 JSON 配置文件**（可热更新）
+* 一份 **oplog payload 的 protobuf 定义**（更适合长期演进）
+* 一份 **SQLCipher 初始化与密钥封装流程**（DPAPI/TPM + key rotation）

@@ -1,0 +1,853 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HyperAssist 系统架构图</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+        
+        :root {
+            --bg-dark: #0f172a;
+            --bg-card: #1e293b;
+            --bg-elevated: #334155;
+            --border: #475569;
+            --text-primary: #f1f5f9;
+            --text-secondary: #94a3b8;
+            --text-muted: #64748b;
+            --accent-blue: #3b82f6;
+            --accent-purple: #8b5cf6;
+            --accent-green: #22c55e;
+            --accent-yellow: #eab308;
+            --accent-red: #ef4444;
+            --accent-cyan: #06b6d4;
+            --accent-orange: #f97316;
+        }
+        
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            background: var(--bg-dark);
+            color: var(--text-primary);
+            line-height: 1.6;
+            min-height: 100vh;
+        }
+        
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+            padding: 40px 24px;
+        }
+        
+        /* Header */
+        header {
+            text-align: center;
+            margin-bottom: 48px;
+            padding-bottom: 32px;
+            border-bottom: 1px solid var(--border);
+        }
+        
+        h1 {
+            font-size: 2.5rem;
+            font-weight: 700;
+            margin-bottom: 12px;
+            background: linear-gradient(135deg, var(--accent-blue), var(--accent-purple));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        
+        .subtitle {
+            font-size: 1.125rem;
+            color: var(--text-secondary);
+        }
+        
+        /* Legend */
+        .legend {
+            display: flex;
+            justify-content: center;
+            gap: 24px;
+            margin-bottom: 48px;
+            flex-wrap: wrap;
+        }
+        
+        .legend-item {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 0.875rem;
+            color: var(--text-secondary);
+        }
+        
+        .legend-dot {
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+        }
+        
+        .legend-dot.done { background: var(--accent-green); }
+        .legend-dot.partial { background: var(--accent-yellow); }
+        .legend-dot.todo { background: var(--accent-red); }
+        
+        /* Architecture Layers */
+        .architecture {
+            display: flex;
+            flex-direction: column;
+            gap: 24px;
+        }
+        
+        .layer {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 16px;
+            overflow: hidden;
+        }
+        
+        .layer-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 20px 24px;
+            background: var(--bg-elevated);
+            border-bottom: 1px solid var(--border);
+        }
+        
+        .layer-title {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        
+        .layer-title h2 {
+            font-size: 1.125rem;
+            font-weight: 600;
+        }
+        
+        .layer-badge {
+            padding: 4px 10px;
+            font-size: 0.75rem;
+            font-weight: 500;
+            border-radius: 9999px;
+            font-family: 'JetBrains Mono', monospace;
+        }
+        
+        .layer-badge.frontend { background: rgba(59, 130, 246, 0.2); color: var(--accent-blue); }
+        .layer-badge.core { background: rgba(139, 92, 246, 0.2); color: var(--accent-purple); }
+        .layer-badge.business { background: rgba(6, 182, 212, 0.2); color: var(--accent-cyan); }
+        .layer-badge.data { background: rgba(34, 197, 94, 0.2); color: var(--accent-green); }
+        .layer-badge.infra { background: rgba(249, 115, 22, 0.2); color: var(--accent-orange); }
+        
+        .layer-progress {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 0.875rem;
+            color: var(--text-secondary);
+        }
+        
+        .progress-bar {
+            width: 100px;
+            height: 6px;
+            background: var(--bg-dark);
+            border-radius: 3px;
+            overflow: hidden;
+        }
+        
+        .progress-fill {
+            height: 100%;
+            border-radius: 3px;
+            transition: width 0.3s ease;
+        }
+        
+        .progress-fill.high { background: var(--accent-green); }
+        .progress-fill.medium { background: var(--accent-yellow); }
+        .progress-fill.low { background: var(--accent-red); }
+        
+        /* Modules Grid */
+        .modules {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+            gap: 16px;
+            padding: 24px;
+        }
+        
+        .module {
+            background: var(--bg-dark);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 16px;
+            transition: all 0.2s ease;
+        }
+        
+        .module:hover {
+            border-color: var(--accent-blue);
+            transform: translateY(-2px);
+        }
+        
+        .module-header {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            margin-bottom: 12px;
+        }
+        
+        .module-name {
+            font-weight: 600;
+            font-size: 0.9375rem;
+        }
+        
+        .module-status {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            flex-shrink: 0;
+        }
+        
+        .module-status.done { background: var(--accent-green); }
+        .module-status.partial { background: var(--accent-yellow); }
+        .module-status.todo { background: var(--accent-red); }
+        
+        .module-path {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            margin-bottom: 8px;
+        }
+        
+        .module-desc {
+            font-size: 0.8125rem;
+            color: var(--text-secondary);
+            margin-bottom: 12px;
+        }
+        
+        .module-tech {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+        
+        .tech-tag {
+            padding: 2px 8px;
+            font-size: 0.6875rem;
+            font-family: 'JetBrains Mono', monospace;
+            background: var(--bg-elevated);
+            border-radius: 4px;
+            color: var(--text-muted);
+        }
+        
+        /* Data Flow */
+        .data-flow {
+            margin-top: 48px;
+            padding-top: 48px;
+            border-top: 1px solid var(--border);
+        }
+        
+        .section-title {
+            font-size: 1.5rem;
+            font-weight: 600;
+            text-align: center;
+            margin-bottom: 32px;
+        }
+        
+        .flow-diagram {
+            display: flex;
+            justify-content: center;
+            align-items: stretch;
+            gap: 16px;
+            padding: 24px;
+            flex-wrap: wrap;
+        }
+        
+        .flow-stage {
+            flex: 1;
+            min-width: 200px;
+            max-width: 280px;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 20px;
+            text-align: center;
+        }
+        
+        .flow-stage-icon {
+            font-size: 2rem;
+            margin-bottom: 12px;
+        }
+        
+        .flow-stage-title {
+            font-weight: 600;
+            margin-bottom: 8px;
+        }
+        
+        .flow-stage-items {
+            font-size: 0.8125rem;
+            color: var(--text-secondary);
+            line-height: 1.8;
+        }
+        
+        .flow-arrow {
+            display: flex;
+            align-items: center;
+            color: var(--text-muted);
+            font-size: 1.5rem;
+        }
+        
+        /* Summary Stats */
+        .summary {
+            margin-top: 48px;
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 16px;
+        }
+        
+        .stat-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 24px;
+            text-align: center;
+        }
+        
+        .stat-value {
+            font-size: 2.5rem;
+            font-weight: 700;
+            margin-bottom: 8px;
+        }
+        
+        .stat-value.green { color: var(--accent-green); }
+        .stat-value.yellow { color: var(--accent-yellow); }
+        .stat-value.red { color: var(--accent-red); }
+        
+        .stat-label {
+            font-size: 0.875rem;
+            color: var(--text-secondary);
+        }
+        
+        /* Footer */
+        footer {
+            margin-top: 64px;
+            padding-top: 24px;
+            border-top: 1px solid var(--border);
+            text-align: center;
+            color: var(--text-muted);
+            font-size: 0.875rem;
+        }
+        
+        @media (max-width: 768px) {
+            h1 { font-size: 1.75rem; }
+            .modules { grid-template-columns: 1fr; }
+            .flow-arrow { transform: rotate(90deg); }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🚀 HyperAssist 系统架构</h1>
+            <p class="subtitle">超级个人助手 · 本地优先 · 端到端加密 · 智能理解</p>
+        </header>
+        
+        <div class="legend">
+            <div class="legend-item">
+                <div class="legend-dot done"></div>
+                <span>已实现 (>80%)</span>
+            </div>
+            <div class="legend-item">
+                <div class="legend-dot partial"></div>
+                <span>部分实现 (20-80%)</span>
+            </div>
+            <div class="legend-item">
+                <div class="legend-dot todo"></div>
+                <span>待实现 (<20%)</span>
+            </div>
+        </div>
+        
+        <div class="architecture">
+            <!-- 表示层 -->
+            <div class="layer">
+                <div class="layer-header">
+                    <div class="layer-title">
+                        <span class="layer-badge frontend">L1 表示层</span>
+                        <h2>用户界面 (Presentation Layer)</h2>
+                    </div>
+                    <div class="layer-progress">
+                        <div class="progress-bar">
+                            <div class="progress-fill high" style="width: 85%"></div>
+                        </div>
+                        <span>85%</span>
+                    </div>
+                </div>
+                <div class="modules">
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">📱 Vue 3 SPA</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">src/</div>
+                        <div class="module-desc">单页应用框架，Composition API 架构</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">Vue 3.4</span>
+                            <span class="tech-tag">TypeScript</span>
+                            <span class="tech-tag">Vite 5</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🎨 UI 组件</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">src/components/</div>
+                        <div class="module-desc">Launcher、侧边栏、卡片等通用组件</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">Tailwind CSS</span>
+                            <span class="tech-tag">Headless UI</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">📄 页面视图</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">src/views/</div>
+                        <div class="module-desc">Inbox、Today、Search、Timeline、Insight、Agent、Settings</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">Vue Router</span>
+                            <span class="tech-tag">KeepAlive</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">📦 状态管理</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">src/stores/</div>
+                        <div class="module-desc">Entry、Task、Search、LLM、Settings 状态</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">Pinia</span>
+                            <span class="tech-tag">Reactivity</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🌉 API Bridge</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">src/api/bridge.ts</div>
+                        <div class="module-desc">Tauri IPC / HTTP API 统一调用层</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">@tauri-apps/api</span>
+                            <span class="tech-tag">Fetch API</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- 应用层 -->
+            <div class="layer">
+                <div class="layer-header">
+                    <div class="layer-title">
+                        <span class="layer-badge core">L2 应用层</span>
+                        <h2>命令与服务 (Application Layer)</h2>
+                    </div>
+                    <div class="layer-progress">
+                        <div class="progress-bar">
+                            <div class="progress-fill high" style="width: 90%"></div>
+                        </div>
+                        <span>90%</span>
+                    </div>
+                </div>
+                <div class="modules">
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🎮 Tauri 命令</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/commands/</div>
+                        <div class="module-desc">Entry、Task、Search、LLM、Security 命令处理</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">Tauri 2.0</span>
+                            <span class="tech-tag">#[tauri::command]</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🌐 HTTP API</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/http_api.rs</div>
+                        <div class="module-desc">RESTful API 服务 (端口 3721)</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">Axum 0.7</span>
+                            <span class="tech-tag">Tower HTTP</span>
+                            <span class="tech-tag">CORS</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">⚡ Job 系统</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/job/</div>
+                        <div class="module-desc">异步任务队列、进度追踪、事件广播</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">Tokio</span>
+                            <span class="tech-tag">mpsc/broadcast</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">⚙️ 配置管理</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/config.rs</div>
+                        <div class="module-desc">应用配置加载与持久化</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">Serde</span>
+                            <span class="tech-tag">JSON</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- 业务逻辑层 -->
+            <div class="layer">
+                <div class="layer-header">
+                    <div class="layer-title">
+                        <span class="layer-badge business">L3 业务逻辑层</span>
+                        <h2>核心业务 (Business Logic Layer)</h2>
+                    </div>
+                    <div class="layer-progress">
+                        <div class="progress-bar">
+                            <div class="progress-fill medium" style="width: 35%"></div>
+                        </div>
+                        <span>35%</span>
+                    </div>
+                </div>
+                <div class="modules">
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🤖 LLM Gateway</span>
+                            <div class="module-status partial"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/llm/</div>
+                        <div class="module-desc">LLM 统一网关，路由策略，上下文裁剪</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">阿里百炼 ✅</span>
+                            <span class="tech-tag">Ollama ⏳</span>
+                            <span class="tech-tag">OpenAI ❌</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🧠 AI 处理</span>
+                            <div class="module-status todo"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/ai/</div>
+                        <div class="module-desc">分类、实体提取、摘要、Embedding、记忆压缩</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">TODO: NLP</span>
+                            <span class="tech-tag">TODO: 向量化</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🔍 搜索引擎</span>
+                            <div class="module-status partial"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/search/</div>
+                        <div class="module-desc">FTS5 全文检索、向量检索、混合排序</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">FTS5 ✅</span>
+                            <span class="tech-tag">Vector ❌</span>
+                            <span class="tech-tag">Hybrid ❌</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🔐 安全分级</span>
+                            <div class="module-status todo"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/security/</div>
+                        <div class="module-desc">L0-L3 安全等级分类器，敏感信息检测</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">TODO: 规则引擎</span>
+                            <span class="tech-tag">TODO: AI 分类</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">📜 策略引擎</span>
+                            <div class="module-status todo"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/policy/</div>
+                        <div class="module-desc">操作策略决策、权限矩阵</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">TODO: 规则匹配</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🤝 Agent Runtime</span>
+                            <div class="module-status todo"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/agent/</div>
+                        <div class="module-desc">计划生成、步骤执行、工具注册、回滚</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">TODO: Planner</span>
+                            <span class="tech-tag">TODO: Executor</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">💡 洞察引擎</span>
+                            <div class="module-status todo"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/insight/</div>
+                        <div class="module-desc">模式识别、智能提醒、报告生成</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">TODO: 模式分析</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">📅 调度引擎</span>
+                            <div class="module-status todo"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/schedule/</div>
+                        <div class="module-desc">今日调度、能量模型</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">TODO: 优先级算法</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- 数据访问层 -->
+            <div class="layer">
+                <div class="layer-header">
+                    <div class="layer-title">
+                        <span class="layer-badge data">L4 数据访问层</span>
+                        <h2>数据存储 (Data Access Layer)</h2>
+                    </div>
+                    <div class="layer-progress">
+                        <div class="progress-bar">
+                            <div class="progress-fill high" style="width: 80%"></div>
+                        </div>
+                        <span>80%</span>
+                    </div>
+                </div>
+                <div class="modules">
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🗄️ SQLite 数据库</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/db/</div>
+                        <div class="module-desc">连接管理、迁移、Repository 模式</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">rusqlite 0.31</span>
+                            <span class="tech-tag">Migrations</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">📊 数据模型</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/db/models/</div>
+                        <div class="module-desc">Entry、Task、Derived、Audit 模型</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">Serde</span>
+                            <span class="tech-tag">JSON 映射</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">📁 Blob 存储</span>
+                            <div class="module-status partial"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/blob/</div>
+                        <div class="module-desc">内容寻址存储 (CAS)</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">SHA-256</span>
+                            <span class="tech-tag">文件系统</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🔄 同步引擎</span>
+                            <div class="module-status todo"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/sync/</div>
+                        <div class="module-desc">Oplog、增量同步、冲突处理</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">TODO: CRDT</span>
+                            <span class="tech-tag">TODO: E2EE</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- 基础设施层 -->
+            <div class="layer">
+                <div class="layer-header">
+                    <div class="layer-title">
+                        <span class="layer-badge infra">L5 基础设施层</span>
+                        <h2>平台与加密 (Infrastructure Layer)</h2>
+                    </div>
+                    <div class="layer-progress">
+                        <div class="progress-bar">
+                            <div class="progress-fill medium" style="width: 40%"></div>
+                        </div>
+                        <span>40%</span>
+                    </div>
+                </div>
+                <div class="modules">
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🖥️ Tauri Runtime</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">src-tauri/</div>
+                        <div class="module-desc">桌面应用运行时、窗口管理、系统托盘</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">Tauri 2.0</span>
+                            <span class="tech-tag">WebView2</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🔑 加密模块</span>
+                            <div class="module-status todo"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/crypto/</div>
+                        <div class="module-desc">主密钥管理、DEK 分级、Entry 密钥派生</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">TODO: DPAPI</span>
+                            <span class="tech-tag">AES-GCM</span>
+                            <span class="tech-tag">HKDF</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">📋 输入捕获</span>
+                            <div class="module-status todo"></div>
+                        </div>
+                        <div class="module-path">src-tauri/src/capture/</div>
+                        <div class="module-desc">剪贴板监听、OCR、全局热键</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">TODO: Clipboard</span>
+                            <span class="tech-tag">TODO: OCR</span>
+                        </div>
+                    </div>
+                    <div class="module">
+                        <div class="module-header">
+                            <span class="module-name">🔌 Tauri 插件</span>
+                            <div class="module-status done"></div>
+                        </div>
+                        <div class="module-path">tauri.conf.json</div>
+                        <div class="module-desc">Shell、FS、Dialog、Clipboard、Global Shortcut、Notification</div>
+                        <div class="module-tech">
+                            <span class="tech-tag">single-instance</span>
+                            <span class="tech-tag">global-shortcut</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- 数据流图 -->
+        <div class="data-flow">
+            <h2 class="section-title">📊 数据流向</h2>
+            <div class="flow-diagram">
+                <div class="flow-stage">
+                    <div class="flow-stage-icon">📥</div>
+                    <div class="flow-stage-title">输入捕获</div>
+                    <div class="flow-stage-items">
+                        快捷键唤醒<br>
+                        文本输入<br>
+                        剪贴板捕获<br>
+                        屏幕 OCR
+                    </div>
+                </div>
+                <div class="flow-arrow">→</div>
+                <div class="flow-stage">
+                    <div class="flow-stage-icon">🔐</div>
+                    <div class="flow-stage-title">安全处理</div>
+                    <div class="flow-stage-items">
+                        安全等级分类<br>
+                        策略检查<br>
+                        内容加密<br>
+                        审计日志
+                    </div>
+                </div>
+                <div class="flow-arrow">→</div>
+                <div class="flow-stage">
+                    <div class="flow-stage-icon">🤖</div>
+                    <div class="flow-stage-title">AI 处理</div>
+                    <div class="flow-stage-items">
+                        类型识别<br>
+                        实体提取<br>
+                        摘要生成<br>
+                        向量嵌入
+                    </div>
+                </div>
+                <div class="flow-arrow">→</div>
+                <div class="flow-stage">
+                    <div class="flow-stage-icon">💾</div>
+                    <div class="flow-stage-title">数据存储</div>
+                    <div class="flow-stage-items">
+                        SQLite 主存储<br>
+                        FTS5 全文索引<br>
+                        向量索引<br>
+                        Blob 附件
+                    </div>
+                </div>
+                <div class="flow-arrow">→</div>
+                <div class="flow-stage">
+                    <div class="flow-stage-icon">🔍</div>
+                    <div class="flow-stage-title">检索呈现</div>
+                    <div class="flow-stage-items">
+                        混合搜索<br>
+                        时间轴展示<br>
+                        洞察报告<br>
+                        Agent 执行
+                    </div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- 进度统计 -->
+        <div class="summary">
+            <div class="stat-card">
+                <div class="stat-value green">5</div>
+                <div class="stat-label">已实现模块</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value yellow">4</div>
+                <div class="stat-label">部分实现</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value red">11</div>
+                <div class="stat-label">待实现</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" style="color: var(--accent-blue);">~55%</div>
+                <div class="stat-label">总体进度</div>
+            </div>
+        </div>
+        
+        <footer>
+            <p>HyperAssist © 2026 · 生成于 <span id="generated-time"></span></p>
+        </footer>
+    </div>
+    
+    <script>
+        document.getElementById('generated-time').textContent = new Date().toLocaleString('zh-CN');
+    </script>
+</body>
+</html>
