@@ -1,43 +1,42 @@
 //! 闲聊对话 Handler
 
-use async_trait::async_trait;
-use crate::error::AppResult;
 use crate::intent::ExecutionResult;
-use crate::skill::handler::{ExecutionContext, SkillHandler};
+use crate::skill::handler::{ExecutionContext, ExecuteFuture, SkillHandler};
 
 /// 闲聊对话 Handler
 pub struct ConversationHandler;
 
-#[async_trait]
 impl SkillHandler for ConversationHandler {
     fn skill_id(&self) -> &str {
         "builtin.conversation"
     }
 
-    async fn execute(
-        &self,
-        _ctx: &ExecutionContext,
-        arguments: &serde_json::Value,
-    ) -> AppResult<ExecutionResult> {
-        let message = arguments
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("你好");
-        
-        // 根据输入生成友好的对话回复
-        let response = generate_response(message);
-        
-        Ok(ExecutionResult {
-            success: true,
-            message: response,
-            data: Some(serde_json::json!({
-                "type": "conversation",
-                "input": message,
-            })),
-            suggestions: vec![
-                "查看我的任务".to_string(),
-                "记录一个想法".to_string(),
-            ],
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ExecutionContext,
+        arguments: &'a serde_json::Value,
+    ) -> ExecuteFuture<'a> {
+        Box::pin(async move {
+            let message = arguments
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("你好");
+            
+            // 根据输入生成友好的对话回复
+            let response = generate_response(message);
+            
+            Ok(ExecutionResult {
+                success: true,
+                message: response,
+                data: Some(serde_json::json!({
+                    "type": "conversation",
+                    "input": message,
+                })),
+                suggestions: vec![
+                    "查看我的任务".to_string(),
+                    "记录一个想法".to_string(),
+                ],
+            })
         })
     }
 }
@@ -72,4 +71,3 @@ fn generate_response(input: &str) -> String {
         input
     )
 }
-

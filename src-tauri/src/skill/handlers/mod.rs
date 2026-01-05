@@ -8,6 +8,7 @@ mod search;
 mod create_task;
 mod create_entry;
 mod complete_task;
+mod delete_task;
 mod help;
 mod conversation;
 
@@ -17,10 +18,11 @@ pub use search::SearchHandler;
 pub use create_task::CreateTaskHandler;
 pub use create_entry::CreateEntryHandler;
 pub use complete_task::CompleteTaskHandler;
+pub use delete_task::DeleteTaskHandler;
 pub use help::HelpHandler;
 pub use conversation::ConversationHandler;
 
-use super::handler::{BoxedHandler, SkillHandler};
+use super::handler::BoxedHandler;
 
 /// 注册所有内置 Handlers
 pub fn register_builtin_handlers() -> Vec<BoxedHandler> {
@@ -31,6 +33,7 @@ pub fn register_builtin_handlers() -> Vec<BoxedHandler> {
         Box::new(CreateTaskHandler),
         Box::new(CreateEntryHandler),
         Box::new(CompleteTaskHandler),
+        Box::new(DeleteTaskHandler),
         Box::new(HelpHandler),
         Box::new(ConversationHandler),
     ]

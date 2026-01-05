@@ -729,6 +729,42 @@ impl SkillRegistry {
                 .idempotent(false)
                 .side_effect(true)
                 .tags(vec!["entry".to_string(), "delete".to_string()])
+                .aliases(vec!["删除记录".to_string(), "移除记录".to_string()])
+                .examples(vec![
+                    SkillExample::new("删除记录 1", serde_json::json!({"entry_id": "1"}), "删除第1条记录"),
+                    SkillExample::new("移除这条记录", serde_json::json!({}), "移除当前记录"),
+                ])
+                .build(),
+
+            // 删除任务
+            Skill::builder("builtin.delete_task", "删除任务")
+                .description_short("删除任务（软删除）")
+                .description_long("将任务标记为已删除，可以恢复")
+                .args_schema(serde_json::json!({
+                    "type": "object",
+                    "required": ["task_index"],
+                    "properties": {
+                        "task_index": {
+                            "type": "integer",
+                            "description": "要删除的任务序号（从列表中）"
+                        },
+                        "task_id": {
+                            "type": "string",
+                            "description": "要删除的任务 ID（可选）"
+                        }
+                    }
+                }))
+                .risk_level(RiskLevel::R2)
+                .idempotent(false)
+                .side_effect(true)
+                .tags(vec!["task".to_string(), "delete".to_string()])
+                .aliases(vec!["删除".to_string(), "移除".to_string(), "删".to_string(), "删除任务".to_string()])
+                .examples(vec![
+                    SkillExample::new("删除 1", serde_json::json!({"task_index": 1}), "删除第1个任务"),
+                    SkillExample::new("删除 2", serde_json::json!({"task_index": 2}), "删除第2个任务"),
+                    SkillExample::new("删除第2个", serde_json::json!({"task_index": 2}), "删除第2个任务"),
+                    SkillExample::new("移除任务1", serde_json::json!({"task_index": 1}), "移除第1个任务"),
+                ])
                 .build(),
         ];
 

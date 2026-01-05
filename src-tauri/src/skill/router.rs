@@ -223,6 +223,11 @@ impl SkillRouter {
 
         for skill in registry.list_enabled() {
             let score = self.calculate_match_score(&input_lower, skill);
+            // Debug: 输出每个技能的匹配分数
+            tracing::debug!(
+                "Skill {} score for '{}': {} (threshold: {})",
+                skill.id, input, score, self.config.min_score_threshold
+            );
             if score >= self.config.min_score_threshold {
                 candidates.push(SkillCandidate {
                     skill_id: skill.id.clone(),
@@ -246,7 +251,9 @@ impl SkillRouter {
 
         // 1. 别名匹配（高权重）
         for alias in &skill.aliases {
-            if input.contains(&alias.to_lowercase()) {
+            let alias_lower = alias.to_lowercase();
+            if input.contains(&alias_lower) {
+                tracing::trace!("Alias match: '{}' contains '{}' for skill {}", input, alias_lower, skill.id);
                 score += 0.8;
             }
         }

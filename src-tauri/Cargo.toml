@@ -72,6 +72,7 @@ toml = "0.8"
 
 # 延迟初始化
 lazy_static = "1.5"
+async-trait = "0.1.89"
 
 # 测试依赖
 [dev-dependencies]

@@ -18,7 +18,7 @@
 //! HTTP API 运行在 `http://127.0.0.1:3721`
 
 use axum::{
-    extract::State,
+    extract::{State, Path},
     http::{Method, StatusCode},
     routing::{get, post},
     Json, Router,
@@ -167,6 +167,9 @@ pub fn create_router(db: Arc<Database>, job_manager: Arc<JobManager>) -> Router 
         .route("/api/skills/:id", get(get_skill_detail))
         // 健康检查
         .route("/api/health", get(health_check))
+        // Trace 日志路由
+        .route("/api/traces/session/:session_id", get(get_session_traces))
+        .route("/api/traces/:trace_id", get(get_trace_detail))
         // FSM 路由 (对话状态机)
         .nest("/api/fsm", fsm_routes())
         .with_state(state)
@@ -855,21 +858,30 @@ struct AIChatV2Request {
 }
 
 #[derive(serde::Serialize)]
+#[derive(Default)]
 struct AIChatV2Response {
     success: bool,
+    #[serde(default)]
     message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     data: Option<serde_json::Value>,
+    #[serde(default)]
     suggestions: Vec<String>,
+    #[serde(default)]
     decision: serde_json::Value,
+    #[serde(default)]
     processing_time_ms: u64,
     /// 会话 ID
-    #[serde(rename = "sessionId")]
+    #[serde(rename = "sessionId", default)]
     session_id: String,
+    /// Trace ID（用于追踪完整日志链）
+    #[serde(rename = "traceId", default, skip_serializing_if = "Option::is_none")]
+    trace_id: Option<String>,
     /// 列表元数据（用于分页和选择）
-    #[serde(rename = "listMeta", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "listMeta", default, skip_serializing_if = "Option::is_none")]
     list_meta: Option<ListMeta>,
     /// 表单动作（用于触发显示表单）
-    #[serde(rename = "formAction", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "formAction", default, skip_serializing_if = "Option::is_none")]
     form_action: Option<FormAction>,
 }
 
@@ -893,12 +905,19 @@ async fn ai_chat_v2(
                 decision: serde_json::json!({}),
                 processing_time_ms: start.elapsed().as_millis() as u64,
                 session_id: String::new(),
+                trace_id: None,
                 list_meta: None,
                 form_action: None,
             });
         }
     };
     let session_id = session.id.clone();
+
+    // 开始 Trace 日志记录
+    let mut trace_ctx = state.trace_logger.start_trace(&session_id).await;
+    let trace_id = trace_ctx.trace_id.clone();
+    trace_ctx.record_user_input(&request.input);
+    trace_ctx.add_metadata("use_llm", serde_json::json!(use_llm));
 
     // 添加用户消息到会话
     let _ = state.session_manager.add_user_message(&session_id, &request.input).await;
@@ -911,37 +930,72 @@ async fn ai_chat_v2(
 
     // 如果是上下文意图，处理它
     if contextual_action.is_contextual() {
-        return handle_contextual_action(&state, &session_id, contextual_action, start).await;
+        // 完成 trace
+        trace_ctx.add_event(crate::trace::TraceEvent::new(crate::trace::TraceEventType::Custom("ContextualAction".to_string()))
+            .with_data("action", serde_json::json!(format!("{:?}", contextual_action))));
+        trace_ctx.finish();
+        let _ = state.trace_logger.finish_trace(&mut trace_ctx).await;
+        
+        let mut response = handle_contextual_action(&state, &session_id, contextual_action, start).await;
+        response.trace_id = Some(trace_id);
+        return response;
     }
 
     // ========== 新增：检查是否有待完成的意图 ==========
     // 如果用户之前说"创建任务"，系统要求补充内容，现在用户输入了内容
     // 则继续完成之前的意图，而不是重新进行路由
     if let Ok(Some(pending)) = state.session_manager.get_pending_intent(&session_id).await {
-        return handle_pending_intent(&state, &session_id, &request.input, pending, start).await;
+        trace_ctx.add_event(crate::trace::TraceEvent::new(crate::trace::TraceEventType::Custom("PendingIntent".to_string()))
+            .with_data("skill_id", serde_json::json!(pending.skill_id.clone())));
+        trace_ctx.finish();
+        let _ = state.trace_logger.finish_trace(&mut trace_ctx).await;
+        
+        let mut response = handle_pending_intent(&state, &session_id, &request.input, pending, start).await;
+        response.trace_id = Some(trace_id);
+        return response;
     }
 
     // 使用 SkillRouter 进行路由
+    let route_start = std::time::Instant::now();
     let route_result = if use_llm {
         state.skill_router.route(&request.input).await
     } else {
         state.skill_router.route_without_llm(&request.input).await
     };
+    let route_duration = route_start.elapsed().as_millis() as u64;
+    
+    trace_ctx.add_event(crate::trace::TraceEvent::new(crate::trace::TraceEventType::IntentClassified)
+        .with_data("use_llm", serde_json::json!(use_llm))
+        .with_data("route_result", serde_json::json!(route_result.is_ok()))
+        .with_duration(route_duration));
 
     match route_result {
         Ok(result) => {
             match &result.decision {
                 RouteDecision::Execute { skill_id, arguments, .. } => {
+                    // 记录执行开始
+                    trace_ctx.add_event(crate::trace::TraceEvent::new(crate::trace::TraceEventType::Custom("SkillExecute".to_string()))
+                        .with_data("skill_id", serde_json::json!(skill_id))
+                        .with_data("arguments", arguments.clone()));
+                    
                     // 执行技能
+                    let exec_start = std::time::Instant::now();
                     let exec_result = execute_skill_v2_with_session(
                         &state,
                         &session_id,
                         skill_id,
                         arguments.clone(),
                     ).await;
+                    let exec_duration = exec_start.elapsed().as_millis() as u64;
 
                     match exec_result {
                         Ok((exec, list_meta)) => {
+                            // 记录执行成功
+                            trace_ctx.add_event(crate::trace::TraceEvent::new(crate::trace::TraceEventType::EffectExecuted)
+                                .with_data("success", serde_json::json!(true))
+                                .with_data("message_preview", serde_json::json!(exec.message.chars().take(100).collect::<String>()))
+                                .with_duration(exec_duration));
+                            
                             // 添加助手消息
                             let _ = state.session_manager.add_assistant_message(
                                 &session_id, 
@@ -952,6 +1006,10 @@ async fn ai_chat_v2(
                             // 检查是否需要返回表单动作
                             let form_action = get_form_actions_for_skill(skill_id, &exec.suggestions);
                             
+                            // 完成 trace
+                            trace_ctx.finish();
+                            let _ = state.trace_logger.finish_trace(&mut trace_ctx).await;
+                            
                             Json(AIChatV2Response {
                                 success: true,
                                 message: exec.message,
@@ -960,21 +1018,30 @@ async fn ai_chat_v2(
                                 decision: serde_json::to_value(&result.decision).unwrap_or_default(),
                                 processing_time_ms: result.processing_time_ms,
                                 session_id,
+                                trace_id: Some(trace_id),
                                 list_meta,
                                 form_action,
                             })
                         }
-                        Err(e) => Json(AIChatV2Response {
-                            success: false,
-                            message: format!("执行失败: {}", e),
-                            data: None,
-                            suggestions: vec![],
-                            decision: serde_json::to_value(&result.decision).unwrap_or_default(),
-                            processing_time_ms: result.processing_time_ms,
-                            session_id,
-                            list_meta: None,
-                            form_action: None,
-                        }),
+                        Err(e) => {
+                            // 记录执行失败
+                            trace_ctx.record_error(&e, Some("skill_execution"));
+                            trace_ctx.finish();
+                            let _ = state.trace_logger.finish_trace(&mut trace_ctx).await;
+                            
+                            Json(AIChatV2Response {
+                                success: false,
+                                message: format!("执行失败: {}", e),
+                                data: None,
+                                suggestions: vec![],
+                                decision: serde_json::to_value(&result.decision).unwrap_or_default(),
+                                processing_time_ms: result.processing_time_ms,
+                                session_id,
+                                trace_id: Some(trace_id),
+                                list_meta: None,
+                                form_action: None,
+                            })
+                        }
                     }
                 }
                 RouteDecision::Clarify { message, options, original_input } => {
@@ -1011,6 +1078,12 @@ async fn ai_chat_v2(
                     // 添加助手消息
                     let _ = state.session_manager.add_assistant_message(&session_id, message, None).await;
 
+                    // 记录需要澄清
+                    trace_ctx.add_event(crate::trace::TraceEvent::new(crate::trace::TraceEventType::ClarificationSent)
+                        .with_data("options_count", serde_json::json!(options.len())));
+                    trace_ctx.finish();
+                    let _ = state.trace_logger.finish_trace(&mut trace_ctx).await;
+
                     Json(AIChatV2Response {
                         success: true,
                         message: message.clone(),
@@ -1022,16 +1095,24 @@ async fn ai_chat_v2(
                         decision: serde_json::to_value(&result.decision).unwrap_or_default(),
                         processing_time_ms: result.processing_time_ms,
                         session_id,
+                        trace_id: Some(trace_id.clone()),
                         list_meta: None,
                         form_action: None,
                     })
                 }
                 RouteDecision::Chat { message } => {
                     // 普通对话 - 调用 LLM
+                    trace_ctx.add_event(crate::trace::TraceEvent::new(crate::trace::TraceEventType::Custom("LLMChat".to_string())));
                     let chat_result = handle_chat_v2(message).await;
                     
                     // 添加助手消息
                     let _ = state.session_manager.add_assistant_message(&session_id, &chat_result, None).await;
+
+                    // 记录响应
+                    trace_ctx.add_event(crate::trace::TraceEvent::new(crate::trace::TraceEventType::ResponseSent)
+                        .with_data("response_length", serde_json::json!(chat_result.len())));
+                    trace_ctx.finish();
+                    let _ = state.trace_logger.finish_trace(&mut trace_ctx).await;
 
                     Json(AIChatV2Response {
                         success: true,
@@ -1044,23 +1125,31 @@ async fn ai_chat_v2(
                         decision: serde_json::to_value(&result.decision).unwrap_or_default(),
                         processing_time_ms: result.processing_time_ms,
                         session_id,
+                        trace_id: Some(trace_id.clone()),
                         list_meta: None,
                         form_action: None,
                     })
                 }
             }
         }
-        Err(e) => Json(AIChatV2Response {
-            success: false,
-            message: format!("路由失败: {}", e),
-            data: None,
-            suggestions: vec![],
-            decision: serde_json::json!({}),
-            processing_time_ms: start.elapsed().as_millis() as u64,
-            session_id,
-            list_meta: None,
-            form_action: None,
-        }),
+        Err(e) => {
+            trace_ctx.record_error(&e.to_string(), Some("routing"));
+            trace_ctx.finish();
+            let _ = state.trace_logger.finish_trace(&mut trace_ctx).await;
+            
+            Json(AIChatV2Response {
+                success: false,
+                message: format!("路由失败: {}", e),
+                data: None,
+                suggestions: vec![],
+                decision: serde_json::json!({}),
+                processing_time_ms: start.elapsed().as_millis() as u64,
+                session_id,
+                trace_id: Some(trace_id),
+                list_meta: None,
+                form_action: None,
+            })
+        }
     }
 }
 
@@ -1110,6 +1199,7 @@ async fn handle_pending_intent(
             decision: serde_json::json!({ "type": "pending_intent" }),
             processing_time_ms: start.elapsed().as_millis() as u64,
             session_id: session_id.to_string(),
+            trace_id: None,
             list_meta: None,
             form_action: None,
         });
@@ -1157,6 +1247,7 @@ async fn handle_pending_intent(
                 }),
                 processing_time_ms: start.elapsed().as_millis() as u64,
                 session_id: session_id.to_string(),
+                trace_id: None,
                 list_meta,
                 form_action,
             })
@@ -1173,6 +1264,7 @@ async fn handle_pending_intent(
                 decision: serde_json::json!({ "type": "error" }),
                 processing_time_ms: start.elapsed().as_millis() as u64,
                 session_id: session_id.to_string(),
+                trace_id: None,
                 list_meta: None,
                 form_action: None,
             })
@@ -1261,6 +1353,7 @@ async fn handle_contextual_action(
                 decision: serde_json::json!({"type": "select_item", "item": item}),
                 processing_time_ms: start.elapsed().as_millis() as u64,
                 session_id: session_id.to_string(),
+                trace_id: None,
                 list_meta: None,
                 form_action: None,
             })
@@ -1279,6 +1372,7 @@ async fn handle_contextual_action(
                 decision: serde_json::json!({"type": "next_page", "page": next_page}),
                 processing_time_ms: start.elapsed().as_millis() as u64,
                 session_id: session_id.to_string(),
+                trace_id: None,
                 list_meta,
                 form_action: None,
             })
@@ -1297,6 +1391,7 @@ async fn handle_contextual_action(
                 decision: serde_json::json!({"type": "prev_page", "page": prev_page}),
                 processing_time_ms: start.elapsed().as_millis() as u64,
                 session_id: session_id.to_string(),
+                trace_id: None,
                 list_meta,
                 form_action: None,
             })
@@ -1313,6 +1408,7 @@ async fn handle_contextual_action(
                 decision: serde_json::json!({"type": "invalid_selection"}),
                 processing_time_ms: start.elapsed().as_millis() as u64,
                 session_id: session_id.to_string(),
+                trace_id: None,
                 list_meta: None,
                 form_action: None,
             })
@@ -1329,6 +1425,7 @@ async fn handle_contextual_action(
                 decision: serde_json::json!({"type": "no_more_pages"}),
                 processing_time_ms: start.elapsed().as_millis() as u64,
                 session_id: session_id.to_string(),
+                trace_id: None,
                 list_meta: None,
                 form_action: None,
             })
@@ -1345,6 +1442,7 @@ async fn handle_contextual_action(
                 decision: serde_json::json!({"type": "first_page"}),
                 processing_time_ms: start.elapsed().as_millis() as u64,
                 session_id: session_id.to_string(),
+                trace_id: None,
                 list_meta: None,
                 form_action: None,
             })
@@ -1362,6 +1460,7 @@ async fn handle_contextual_action(
                 decision: serde_json::json!({"type": "clear_context"}),
                 processing_time_ms: start.elapsed().as_millis() as u64,
                 session_id: session_id.to_string(),
+                trace_id: None,
                 list_meta: None,
                 form_action: None,
             })
@@ -1376,6 +1475,7 @@ async fn handle_contextual_action(
                 decision: serde_json::json!({}),
                 processing_time_ms: start.elapsed().as_millis() as u64,
                 session_id: session_id.to_string(),
+                trace_id: None,
                 list_meta: None,
                 form_action: None,
             })
@@ -2235,5 +2335,70 @@ async fn health_check(
             "failed": job_stats.failed
         }
     }))
+}
+
+// ==================== Trace 日志 API ====================
+
+/// 获取会话的所有 Trace 日志
+async fn get_session_traces(
+    State(state): State<Arc<ApiState>>,
+    Path(session_id): Path<String>,
+) -> Json<serde_json::Value> {
+    let traces = state.trace_logger.get_session_traces(&session_id, 50).await;
+    
+    let trace_list: Vec<serde_json::Value> = traces
+        .iter()
+        .map(|t| serde_json::json!({
+            "trace_id": t.trace_id,
+            "session_id": t.session_id,
+            "start_time": t.start_time,
+            "end_time": t.end_time,
+            "duration_ms": t.duration_ms(),
+            "event_count": t.events.len(),
+            "events": t.events.iter().map(|e| serde_json::json!({
+                "event_id": e.event_id,
+                "event_type": format!("{:?}", e.event_type),
+                "timestamp": e.timestamp,
+                "duration_ms": e.duration_ms,
+                "data": e.data,
+            })).collect::<Vec<_>>(),
+            "metadata": t.metadata,
+        }))
+        .collect();
+    
+    Json(serde_json::json!({
+        "session_id": session_id,
+        "traces": trace_list,
+        "count": trace_list.len(),
+    }))
+}
+
+/// 获取单个 Trace 的详细信息
+async fn get_trace_detail(
+    State(state): State<Arc<ApiState>>,
+    Path(trace_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    match state.trace_logger.get_trace(&trace_id).await {
+        Some(trace) => {
+            Ok(Json(serde_json::json!({
+                "trace_id": trace.trace_id,
+                "session_id": trace.session_id,
+                "span_id": trace.span_id,
+                "parent_span_id": trace.parent_span_id,
+                "start_time": trace.start_time,
+                "end_time": trace.end_time,
+                "duration_ms": trace.duration_ms(),
+                "events": trace.events.iter().map(|e| serde_json::json!({
+                    "event_id": e.event_id,
+                    "event_type": format!("{:?}", e.event_type),
+                    "timestamp": e.timestamp,
+                    "duration_ms": e.duration_ms,
+                    "data": e.data,
+                })).collect::<Vec<serde_json::Value>>(),
+                "metadata": trace.metadata,
+            })))
+        }
+        None => Err((StatusCode::NOT_FOUND, format!("Trace not found: {}", trace_id))),
+    }
 }
 

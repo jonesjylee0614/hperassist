@@ -19,6 +19,11 @@ const inputContent = ref('')
 const isProcessing = computed(() => llmStore.loading)
 const connectionStatus = ref<'connected' | 'disconnected' | 'checking'>('checking')
 
+// 日志面板状态
+const showTracePanel = ref(false)
+const traceData = ref<any[]>([])
+const isLoadingTrace = ref(false)
+
 // 消息列表（从 llmStore 获取并转换格式）
 const messages = computed(() => {
   return llmStore.messages.map(msg => {
@@ -177,6 +182,72 @@ function clearMessages() {
   llmStore.clearMessages()
 }
 
+// 获取会话日志
+async function fetchSessionTraces() {
+  const sessionId = llmStore.sessionId
+  if (!sessionId) {
+    console.warn('[WebAIView] No session ID available')
+    return
+  }
+  
+  isLoadingTrace.value = true
+  try {
+    const response = await fetch(`${API_BASE}/api/traces/session/${sessionId}`)
+    if (response.ok) {
+      const data = await response.json()
+      traceData.value = data.traces || []
+    } else {
+      console.error('[WebAIView] Failed to fetch traces:', response.statusText)
+    }
+  } catch (e) {
+    console.error('[WebAIView] Error fetching traces:', e)
+  } finally {
+    isLoadingTrace.value = false
+  }
+}
+
+// 切换日志面板
+function toggleTracePanel() {
+  showTracePanel.value = !showTracePanel.value
+  if (showTracePanel.value) {
+    fetchSessionTraces()
+  }
+}
+
+// 格式化事件类型
+function formatEventType(eventType: string): string {
+  const typeMap: Record<string, string> = {
+    'UserInput': '📝 用户输入',
+    'IntentClassified': '🎯 意图识别',
+    'FsmTransition': '🔀 状态转换',
+    'ClarificationSent': '❓ 请求澄清',
+    'UserClarified': '✅ 用户澄清',
+    'PlanGenerated': '📋 生成计划',
+    'EffectExecuted': '⚡ 执行 Effect',
+    'EffectRolledBack': '↩️ 回滚 Effect',
+    'ResponseSent': '📤 发送响应',
+    'Error': '❌ 错误',
+  }
+  
+  // 处理 Custom("xxx") 格式
+  if (eventType.startsWith('Custom(')) {
+    const customType = eventType.slice(8, -2)
+    return `🔧 ${customType}`
+  }
+  
+  return typeMap[eventType] || eventType
+}
+
+// 格式化时间戳
+function formatTimestamp(ts: number): string {
+  return new Date(ts).toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  })
+}
+
 // 滚动到底部
 watch(messages, () => {
   nextTick(() => {
@@ -236,9 +307,165 @@ watch(messages, () => {
           >
             清除
           </button>
+          
+          <!-- 查看日志按钮 -->
+          <button 
+            class="flex items-center gap-1 text-dark-400 hover:text-brand-400 text-sm transition-colors"
+            :class="{ 'text-brand-400': showTracePanel }"
+            @click="toggleTracePanel"
+          >
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" 
+                d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01" />
+            </svg>
+            日志
+          </button>
         </div>
       </div>
     </header>
+    
+    <!-- 日志面板 -->
+    <Transition name="slide">
+      <div 
+        v-if="showTracePanel"
+        class="trace-panel fixed right-0 top-0 bottom-0 w-96 bg-dark-900 border-l border-dark-700 shadow-xl z-50 flex flex-col"
+      >
+        <!-- 面板头部 -->
+        <div class="flex-shrink-0 px-4 py-3 border-b border-dark-700 flex items-center justify-between">
+          <h3 class="text-lg font-semibold text-dark-100 flex items-center gap-2">
+            <svg class="w-5 h-5 text-brand-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" 
+                d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+            </svg>
+            执行日志链
+          </h3>
+          <div class="flex items-center gap-2">
+            <button 
+              class="text-dark-400 hover:text-dark-200 p-1"
+              :disabled="isLoadingTrace"
+              @click="fetchSessionTraces"
+            >
+              <svg class="w-4 h-4" :class="{ 'animate-spin': isLoadingTrace }" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" 
+                  d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+              </svg>
+            </button>
+            <button 
+              class="text-dark-400 hover:text-dark-200 p-1"
+              @click="showTracePanel = false"
+            >
+              <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        
+        <!-- 面板内容 -->
+        <div class="flex-1 overflow-y-auto p-4 space-y-4">
+          <div v-if="isLoadingTrace" class="flex items-center justify-center py-8">
+            <svg class="w-6 h-6 text-brand-400 animate-spin" fill="none" viewBox="0 0 24 24">
+              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+            </svg>
+          </div>
+          
+          <div v-else-if="traceData.length === 0" class="text-center py-8 text-dark-500">
+            <svg class="w-12 h-12 mx-auto mb-2 opacity-50" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" 
+                d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+            </svg>
+            暂无日志记录
+            <p class="text-xs mt-1">发送消息后将显示执行日志</p>
+          </div>
+          
+          <!-- Trace 列表 -->
+          <div 
+            v-for="(trace, traceIdx) in traceData" 
+            :key="trace.trace_id"
+            class="trace-item bg-dark-800 rounded-lg overflow-hidden"
+          >
+            <!-- Trace 头部 -->
+            <div class="px-3 py-2 bg-dark-700/50 flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <span class="text-xs text-dark-400">#{{ traceData.length - traceIdx }}</span>
+                <span class="text-sm font-medium text-dark-200">
+                  {{ formatTimestamp(trace.start_time) }}
+                </span>
+              </div>
+              <span 
+                class="text-xs px-2 py-0.5 rounded-full"
+                :class="trace.end_time ? 'bg-green-900/50 text-green-400' : 'bg-yellow-900/50 text-yellow-400'"
+              >
+                {{ trace.end_time ? `${trace.duration_ms}ms` : '进行中...' }}
+              </span>
+            </div>
+            
+            <!-- 事件列表 -->
+            <div class="p-2 space-y-1">
+              <div 
+                v-for="(event, eventIdx) in trace.events" 
+                :key="event.event_id"
+                class="event-item flex items-start gap-2 py-1.5 px-2 rounded hover:bg-dark-700/50"
+              >
+                <!-- 连接线 -->
+                <div class="flex-shrink-0 flex flex-col items-center">
+                  <div 
+                    class="w-2 h-2 rounded-full"
+                    :class="{
+                      'bg-brand-500': event.event_type.includes('Input'),
+                      'bg-purple-500': event.event_type.includes('Intent') || event.event_type.includes('Classified'),
+                      'bg-green-500': event.event_type.includes('Executed') || event.event_type.includes('Response'),
+                      'bg-red-500': event.event_type.includes('Error'),
+                      'bg-yellow-500': event.event_type.includes('Clarif'),
+                      'bg-dark-400': !['Input', 'Intent', 'Classified', 'Executed', 'Response', 'Error', 'Clarif'].some(t => event.event_type.includes(t)),
+                    }"
+                  />
+                  <div 
+                    v-if="eventIdx < trace.events.length - 1"
+                    class="w-0.5 h-full bg-dark-600 mt-1"
+                  />
+                </div>
+                
+                <!-- 事件内容 -->
+                <div class="flex-1 min-w-0">
+                  <div class="flex items-center gap-2">
+                    <span class="text-xs font-medium text-dark-200">
+                      {{ formatEventType(event.event_type) }}
+                    </span>
+                    <span v-if="event.duration_ms" class="text-xs text-dark-500">
+                      {{ event.duration_ms }}ms
+                    </span>
+                  </div>
+                  
+                  <!-- 事件数据预览 -->
+                  <div v-if="Object.keys(event.data || {}).length > 0" class="mt-1">
+                    <div 
+                      v-for="(value, key) in event.data" 
+                      :key="key"
+                      class="text-xs text-dark-400 truncate"
+                    >
+                      <span class="text-dark-500">{{ key }}:</span> 
+                      {{ typeof value === 'string' ? value.slice(0, 50) : JSON.stringify(value).slice(0, 50) }}{{ String(value).length > 50 ? '...' : '' }}
+                    </div>
+                  </div>
+                </div>
+                
+                <!-- 时间戳 -->
+                <span class="flex-shrink-0 text-xs text-dark-500">
+                  {{ formatTimestamp(event.timestamp).split(':').slice(1).join(':') }}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+        
+        <!-- 面板底部 -->
+        <div class="flex-shrink-0 px-4 py-2 border-t border-dark-700 text-xs text-dark-500 text-center">
+          Session: {{ llmStore.sessionId?.slice(0, 8) }}...
+        </div>
+      </div>
+    </Transition>
 
     <!-- 消息列表 -->
     <div class="flex-1 overflow-hidden">
@@ -438,5 +665,39 @@ watch(messages, () => {
 .messages-container::-webkit-scrollbar-thumb {
   background-color: rgba(255, 255, 255, 0.1);
   border-radius: 3px;
+}
+
+/* 日志面板动画 */
+.slide-enter-active,
+.slide-leave-active {
+  transition: transform 0.3s ease, opacity 0.3s ease;
+}
+
+.slide-enter-from,
+.slide-leave-to {
+  transform: translateX(100%);
+  opacity: 0;
+}
+
+.trace-panel {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.1) transparent;
+}
+
+.trace-panel::-webkit-scrollbar {
+  width: 4px;
+}
+
+.trace-panel::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.trace-panel::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.1);
+  border-radius: 2px;
+}
+
+.event-item {
+  transition: background-color 0.15s ease;
 }
 </style>

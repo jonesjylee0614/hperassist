@@ -6,7 +6,6 @@
 use std::sync::Arc;
 use std::future::Future;
 use std::pin::Pin;
-use async_trait::async_trait;
 
 use crate::db::Database;
 use crate::effects::EffectsManager;
@@ -71,10 +70,14 @@ impl ExecutionContext {
 // SkillHandler Trait
 // ============================================================================
 
+/// 异步执行函数返回类型
+pub type ExecuteFuture<'a> = Pin<Box<dyn Future<Output = AppResult<ExecutionResult>> + Send + 'a>>;
+
 /// Skill 处理器 Trait
 /// 
 /// 每个 Skill 实现此 trait 来定义自己的执行逻辑
-#[async_trait]
+/// 
+/// 注意：使用手动的 Future 返回类型而非 async_trait 以保证 dyn 兼容性
 pub trait SkillHandler: Send + Sync {
     /// 返回处理的 Skill ID
     fn skill_id(&self) -> &str;
@@ -87,11 +90,11 @@ pub trait SkillHandler: Send + Sync {
     /// 
     /// # Returns
     /// ExecutionResult 包含执行结果
-    async fn execute(
-        &self,
-        ctx: &ExecutionContext,
-        arguments: &serde_json::Value,
-    ) -> AppResult<ExecutionResult>;
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ExecutionContext,
+        arguments: &'a serde_json::Value,
+    ) -> ExecuteFuture<'a>;
 
     /// 是否支持 dry-run 模式（默认支持）
     fn supports_dry_run(&self) -> bool {
@@ -139,18 +142,21 @@ struct FnHandler {
     handler: AsyncHandlerFn,
 }
 
-#[async_trait]
 impl SkillHandler for FnHandler {
     fn skill_id(&self) -> &str {
         &self.skill_id
     }
 
-    async fn execute(
-        &self,
-        ctx: &ExecutionContext,
-        arguments: &serde_json::Value,
-    ) -> AppResult<ExecutionResult> {
-        (self.handler)(ctx.clone(), arguments.clone()).await
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ExecutionContext,
+        arguments: &'a serde_json::Value,
+    ) -> ExecuteFuture<'a> {
+        let ctx_clone = ctx.clone();
+        let args_clone = arguments.clone();
+        Box::pin(async move {
+            (self.handler)(ctx_clone, args_clone).await
+        })
     }
 }
 

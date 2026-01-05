@@ -1,26 +1,24 @@
 //! 查看任务 Handler
 
-use async_trait::async_trait;
 use crate::db::models::task::TaskListQuery;
 use crate::db::repository::TaskRepository;
-use crate::error::AppResult;
 use crate::intent::ExecutionResult;
-use crate::skill::handler::{ExecutionContext, SkillHandler};
+use crate::skill::handler::{ExecutionContext, ExecuteFuture, SkillHandler};
 
 /// 查看任务 Handler
 pub struct ListTasksHandler;
 
-#[async_trait]
 impl SkillHandler for ListTasksHandler {
     fn skill_id(&self) -> &str {
         "builtin.list_tasks"
     }
 
-    async fn execute(
-        &self,
-        ctx: &ExecutionContext,
-        arguments: &serde_json::Value,
-    ) -> AppResult<ExecutionResult> {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ExecutionContext,
+        arguments: &'a serde_json::Value,
+    ) -> ExecuteFuture<'a> {
+        Box::pin(async move {
         let conn = ctx.db.get_conn()?;
         
         // 解析参数
@@ -90,6 +88,7 @@ impl SkillHandler for ListTasksHandler {
                 vec!["创建一个任务".to_string()]
             },
         })
+        }) // End of Box::pin
     }
 }
 
