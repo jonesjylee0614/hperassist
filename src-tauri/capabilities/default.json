@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window",
-  "windows": ["main"],
+  "description": "Capability for all windows",
+  "windows": ["main", "ai-command"],
   "permissions": [
     "core:default",
     "core:window:default",
@@ -18,12 +18,21 @@
     "core:window:allow-is-minimized",
     "core:window:allow-is-visible",
     "core:window:allow-set-always-on-top",
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-size",
+    "core:window:allow-inner-size",
+    "core:window:allow-outer-size",
     "shell:default",
     "shell:allow-open",
     "fs:default",
     "dialog:default",
     "clipboard-manager:default",
     "global-shortcut:default",
+    "global-shortcut:allow-is-registered",
+    "global-shortcut:allow-register",
+    "global-shortcut:allow-register-all",
+    "global-shortcut:allow-unregister",
+    "global-shortcut:allow-unregister-all",
     "notification:default"
   ]
 }

@@ -29,6 +29,9 @@ interface WindowAPI {
   isMaximized: () => Promise<boolean>
   isMinimized: () => Promise<boolean>
   isVisible: () => Promise<boolean>
+  startDragging: () => Promise<void>
+  setSize: (size: { type: string; width: number; height: number }) => Promise<void>
+  innerSize: () => Promise<{ width: number; height: number }>
 }
 
 // 检测是否在 Tauri 环境中（用于窗口操作）
@@ -286,6 +289,9 @@ export async function getWindow(): Promise<WindowAPI> {
     isMaximized: async () => false,
     isMinimized: async () => false,
     isVisible: async () => true,
+    startDragging: async () => console.log('[Bridge] window.startDragging (Web 模式不支持)'),
+    setSize: async () => console.log('[Bridge] window.setSize (Web 模式不支持)'),
+    innerSize: async () => ({ width: window.innerWidth, height: window.innerHeight }),
   }
 }
 

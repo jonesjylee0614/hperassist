@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ref, onMounted, nextTick, watch } from 'vue'
-import { invoke } from '@/api/bridge'
+import { invoke, getWindow, isInTauri } from '@/api/bridge'
 import { useRouter } from 'vue-router'
 import { useFsm } from '@/composables/useFsm'
 import { ClarificationDialog, ConfirmationDialog } from '@/components/fsm'
 import type { ClarificationInfo, ConfirmationInfo } from '@/types'
 
 const router = useRouter()
+const isExpanded = ref(false)
 
 // FSM 组合函数
 const fsm = useFsm()
@@ -68,6 +69,49 @@ async function hideWindow() {
     await invoke('hide_ai_command')
   } catch (e) {
     console.error('Failed to hide window:', e)
+  }
+}
+
+// 窗口控制函数
+async function closeWindow() {
+  await hideWindow()
+}
+
+// 手动拖动窗口
+async function startDrag() {
+  if (!isInTauri()) return
+  try {
+    const win = await getWindow()
+    await win.startDragging()
+  } catch (e) {
+    console.error('Failed to start dragging:', e)
+  }
+}
+
+async function toggleExpand() {
+  try {
+    const win = await getWindow()
+    if (isExpanded.value) {
+      // 收缩回默认高度
+      await win.setSize({ type: 'Logical', width: 680, height: 80 })
+      isExpanded.value = false
+    } else {
+      // 展开窗口高度
+      await win.setSize({ type: 'Logical', width: 680, height: 400 })
+      isExpanded.value = true
+    }
+  } catch (e) {
+    console.error('Failed to resize window:', e)
+  }
+}
+
+async function resetWindowSize() {
+  try {
+    const win = await getWindow()
+    await win.setSize({ type: 'Logical', width: 680, height: 80 })
+    isExpanded.value = false
+  } catch (e) {
+    console.error('Failed to reset window size:', e)
   }
 }
 
@@ -282,15 +326,59 @@ watch(inputContent, () => {
   >
     <!-- 主输入区域 -->
     <div class="ai-command-input-wrapper glass-dark rounded-2xl overflow-hidden shadow-2xl border border-dark-700/50">
-      <!-- 拖动区域 -->
-      <div class="drag-region" data-tauri-drag-region></div>
+      <!-- 标题栏 - 拖动区域 + 窗口控制按钮 -->
+      <div 
+        class="titlebar flex items-center justify-between h-7 px-2 bg-dark-800/50 cursor-move"
+        @mousedown="startDrag"
+      >
+        <!-- 左侧拖动指示 -->
+        <div class="flex items-center gap-1.5 text-dark-500 pointer-events-none select-none">
+          <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
+            <circle cx="4" cy="6" r="2"/>
+            <circle cx="12" cy="6" r="2"/>
+            <circle cx="4" cy="12" r="2"/>
+            <circle cx="12" cy="12" r="2"/>
+            <circle cx="4" cy="18" r="2"/>
+            <circle cx="12" cy="18" r="2"/>
+          </svg>
+          <span class="text-xs">AI OS</span>
+        </div>
+        
+        <!-- 右侧窗口控制按钮 -->
+        <div class="flex items-center gap-0.5" @mousedown.stop>
+          <!-- 展开/收缩 -->
+          <button 
+            class="window-btn p-1.5 rounded hover:bg-dark-600/50 transition-colors"
+            :title="isExpanded ? '收缩窗口' : '展开窗口'"
+            @click="toggleExpand"
+          >
+            <svg v-if="!isExpanded" class="w-3 h-3 text-dark-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4" />
+            </svg>
+            <svg v-else class="w-3 h-3 text-dark-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 9V4.5M9 9H4.5M9 9L3.75 3.75M9 15v4.5M9 15H4.5M9 15l-5.25 5.25M15 9h4.5M15 9V4.5M15 9l5.25-5.25M15 15h4.5M15 15v4.5m0-4.5l5.25 5.25" />
+            </svg>
+          </button>
+          
+          <!-- 关闭按钮 -->
+          <button 
+            class="window-btn p-1.5 rounded hover:bg-red-500/30 transition-colors group"
+            title="关闭 (ESC)"
+            @click="closeWindow"
+          >
+            <svg class="w-3 h-3 text-dark-400 group-hover:text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+      </div>
       
       <!-- 输入行 -->
       <div class="flex items-center px-4 py-3 gap-3">
-        <!-- AI 图标（可拖动区域） -->
-        <div class="flex-shrink-0 drag-handle" data-tauri-drag-region>
+        <!-- AI 图标 -->
+        <div class="flex-shrink-0">
           <div 
-            class="w-8 h-8 rounded-full bg-gradient-to-br from-brand-500 to-purple-600 flex items-center justify-center cursor-move"
+            class="w-8 h-8 rounded-full bg-gradient-to-br from-brand-500 to-purple-600 flex items-center justify-center"
             :class="{ 'animate-pulse': isProcessing }"
           >
             <svg class="w-4 h-4 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -402,26 +490,14 @@ watch(inputContent, () => {
   backdrop-filter: blur(20px);
 }
 
-/* 拖动区域 - 顶部边缘 */
-.drag-region {
-  height: 8px;
-  -webkit-app-region: drag;
+/* 标题栏拖动区域 */
+.titlebar {
   cursor: move;
 }
 
-/* 可拖动的把手 */
-.drag-handle {
-  -webkit-app-region: drag;
-}
-
-/* 不可拖动的元素 */
-.no-drag {
-  -webkit-app-region: no-drag;
-}
-
-/* 建议按钮不可拖动 */
-:deep(.suggestion-btn) {
-  -webkit-app-region: no-drag;
+/* 窗口控制按钮 */
+.window-btn {
+  cursor: pointer;
 }
 
 .result-enter-active,

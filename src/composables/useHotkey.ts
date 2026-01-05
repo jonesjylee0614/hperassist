@@ -59,7 +59,7 @@ export function useHotkey() {
    * 注册全局热键
    */
   async function registerGlobalHotkey() {
-    const hotkey = settingsStore.settings.globalHotkey || 'Super+Space'
+    const hotkey = settingsStore.settings.globalHotkey || 'Alt+Space'
     
     if (inTauri) {
       // Tauri 模式
@@ -105,7 +105,7 @@ export function useHotkey() {
    * 注销全局热键
    */
   async function unregisterGlobalHotkey() {
-    const hotkey = settingsStore.settings.globalHotkey || 'Super+Space'
+    const hotkey = settingsStore.settings.globalHotkey || 'Alt+Space'
     
     if (inTauri) {
       try {

@@ -46,7 +46,11 @@ mod planner;
 mod services;
 
 use std::sync::Arc;
-use tauri::{Manager, Emitter};
+use tauri::{
+    Manager, Emitter,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -72,8 +76,62 @@ fn toggle_ai_command_window(app: &tauri::AppHandle) {
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
+        let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+/// 隐藏主窗口到托盘
+fn hide_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+}
+
+/// 退出应用
+fn quit_app(app: &tauri::AppHandle) {
+    app.exit(0);
+}
+
+/// 设置系统托盘
+fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    // 创建托盘菜单项
+    let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let ai_command_item = MenuItem::with_id(app, "ai_command", "AI 命令 (Alt+Space)", true, None::<&str>)?;
+    let separator = MenuItem::with_id(app, "separator", "─────────", false, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    
+    // 创建托盘菜单
+    let menu = Menu::with_items(app, &[&show_item, &ai_command_item, &separator, &quit_item])?;
+    
+    // 创建托盘图标
+    let handle = app.handle().clone();
+    let _tray = TrayIconBuilder::new()
+        .icon(app.default_window_icon().unwrap().clone())
+        .menu(&menu)
+        .tooltip("HyperAssist - 超级个人助手")
+        .on_menu_event(move |app, event| {
+            match event.id.as_ref() {
+                "show" => show_main_window(app),
+                "ai_command" => toggle_ai_command_window(app),
+                "quit" => quit_app(app),
+                _ => {}
+            }
+        })
+        .on_tray_icon_event(move |tray, event| {
+            // 左键单击显示主窗口
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    
+    tracing::info!("System tray initialized");
+    Ok(())
 }
 
 fn main() {
@@ -170,6 +228,22 @@ fn main() {
             
             // 注册全局快捷键
             setup_global_shortcuts(app)?;
+            
+            // 设置系统托盘
+            setup_tray(app)?;
+            
+            // 设置窗口关闭事件 - 最小化到托盘而不是关闭
+            if let Some(main_window) = app.get_webview_window("main") {
+                let handle = app.handle().clone();
+                main_window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        // 阻止默认关闭行为，改为隐藏到托盘
+                        api.prevent_close();
+                        hide_main_window(&handle);
+                        tracing::debug!("Main window minimized to tray");
+                    }
+                });
+            }
 
             tracing::info!("HyperAssist initialized successfully");
             Ok(())
@@ -221,6 +295,10 @@ fn main() {
             // AI Command 窗口命令
             commands::system::toggle_ai_command,
             commands::system::hide_ai_command,
+            // 窗口控制命令
+            commands::system::minimize_to_tray,
+            commands::system::show_main_window,
+            commands::system::quit_app,
             // Skill 系统命令
             commands::skill::recognize_skill,
             commands::skill::execute_skill,
@@ -246,23 +324,72 @@ fn main() {
 /// 设置全局快捷键
 fn setup_global_shortcuts(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
+    let global_shortcut = app.global_shortcut();
     
-    // AI Command 快捷键: Alt+Space
-    // 这是一个常见的启动器快捷键，类似 Alfred/Raycast
-    let ai_command_shortcut = Shortcut::new(Some(Modifiers::ALT), Code::Space);
+    // 主快捷键: Alt+Space
+    let alt_space = Shortcut::new(Some(Modifiers::ALT), Code::Space);
     
-    // 尝试注册快捷键
-    match app.global_shortcut().on_shortcut(ai_command_shortcut, move |_app, shortcut, event| {
+    // 备用快捷键: Ctrl+Space (如果 Alt+Space 被占用)
+    let ctrl_space = Shortcut::new(Some(Modifiers::CONTROL), Code::Space);
+    
+    // 另一个备用: Ctrl+Alt+Space
+    let ctrl_alt_space = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
+    
+    let handle_clone = handle.clone();
+    let shortcut_handler = move |_app: &tauri::AppHandle, shortcut: &Shortcut, event: tauri_plugin_global_shortcut::ShortcutEvent| {
         if event.state == ShortcutState::Pressed {
             tracing::debug!("Global shortcut pressed: {:?}", shortcut);
-            toggle_ai_command_window(&handle);
+            toggle_ai_command_window(&handle_clone);
         }
-    }) {
+    };
+    
+    // 尝试注册主快捷键 Alt+Space
+    let mut registered = false;
+    
+    match global_shortcut.on_shortcut(alt_space.clone(), shortcut_handler.clone()) {
         Ok(_) => {
-            tracing::info!("Global shortcuts registered: Alt+Space for AI Command");
+            tracing::info!("✅ Global shortcut registered: Alt+Space");
+            registered = true;
         }
         Err(e) => {
-            tracing::warn!("Failed to register global shortcut: {}. AI Command can still be toggled via API.", e);
+            tracing::warn!("Failed to register Alt+Space: {}. Trying Ctrl+Space...", e);
+        }
+    }
+    
+    // 如果 Alt+Space 失败，尝试 Ctrl+Space
+    if !registered {
+        let handle_clone2 = handle.clone();
+        match global_shortcut.on_shortcut(ctrl_space.clone(), move |_app, shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                tracing::debug!("Global shortcut pressed: {:?}", shortcut);
+                toggle_ai_command_window(&handle_clone2);
+            }
+        }) {
+            Ok(_) => {
+                tracing::info!("✅ Global shortcut registered: Ctrl+Space (fallback)");
+                registered = true;
+            }
+            Err(e) => {
+                tracing::warn!("Failed to register Ctrl+Space: {}. Trying Ctrl+Alt+Space...", e);
+            }
+        }
+    }
+    
+    // 如果都失败了，尝试 Ctrl+Alt+Space
+    if !registered {
+        let handle_clone3 = handle.clone();
+        match global_shortcut.on_shortcut(ctrl_alt_space.clone(), move |_app, shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                tracing::debug!("Global shortcut pressed: {:?}", shortcut);
+                toggle_ai_command_window(&handle_clone3);
+            }
+        }) {
+            Ok(_) => {
+                tracing::info!("✅ Global shortcut registered: Ctrl+Alt+Space (fallback)");
+            }
+            Err(e) => {
+                tracing::error!("❌ Failed to register any global shortcut: {}. AI Command can only be toggled via tray menu.", e);
+            }
         }
     }
     

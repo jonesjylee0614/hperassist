@@ -111,3 +111,30 @@ pub async fn hide_ai_command(app_handle: tauri::AppHandle) -> AppResult<()> {
     Ok(())
 }
 
+/// 最小化主窗口到托盘
+#[tauri::command]
+pub async fn minimize_to_tray(app_handle: tauri::AppHandle) -> AppResult<()> {
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    Ok(())
+}
+
+/// 显示主窗口
+#[tauri::command]
+pub async fn show_main_window(app_handle: tauri::AppHandle) -> AppResult<()> {
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+    Ok(())
+}
+
+/// 退出应用
+#[tauri::command]
+pub async fn quit_app(app_handle: tauri::AppHandle) -> AppResult<()> {
+    app_handle.exit(0);
+    Ok(())
+}
+
