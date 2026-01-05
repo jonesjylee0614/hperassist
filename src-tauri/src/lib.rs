@@ -31,3 +31,9 @@ pub mod flow;
 pub mod workspace;
 pub mod trace;
 pub mod api;
+
+// planner 模块已废弃，功能已融合到 v2 架构中
+// pub mod planner;
+
+// 服务层 - 统一业务抽象
+pub mod services;

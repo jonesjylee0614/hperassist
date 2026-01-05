@@ -76,10 +76,10 @@ impl DisambiguateGuard {
         match domain {
             IntentDomain::Task => 0.80,     // 任务操作要求更高
             IntentDomain::Calendar => 0.80, // 日历操作要求更高
-            IntentDomain::Note => 0.70,
+            IntentDomain::Note | IntentDomain::Entry => 0.70,
             IntentDomain::Search => 0.65, // 只读操作可以宽松
             IntentDomain::Chat => 0.50,
-            IntentDomain::Device => 0.75,
+            IntentDomain::Device | IntentDomain::System => 0.75,
             IntentDomain::Unknown => 0.90, // 未知域要求最高
         }
     }

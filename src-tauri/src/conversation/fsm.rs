@@ -1,7 +1,7 @@
 //! 状态机核心实现
 
 use super::types::*;
-use super::guard::{CancelGuard, ConfirmationPolicy, DisambiguateGuard};
+use super::guard::{CancelGuard, DisambiguateGuard};
 
 /// 状态机转换事件
 #[derive(Debug, Clone)]
@@ -110,7 +110,7 @@ impl ConversationFsm {
     fn compute_transition(
         &self,
         event: &FsmEvent,
-        intent: Option<&IntentV2>,
+        _intent: Option<&IntentV2>,
         context: &SessionContext,
     ) -> (ConversationState, Option<String>, bool, Option<String>) {
         match (&self.current_state, event) {

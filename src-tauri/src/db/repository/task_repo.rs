@@ -9,6 +9,8 @@ pub struct TaskRepository;
 impl TaskRepository {
     /// 获取 Task 列表
     pub fn list(conn: &Connection, query: &TaskListQuery) -> AppResult<Vec<Task>> {
+        tracing::info!("TaskRepository: Listing tasks with query: status={:?}, limit={:?}, offset={:?}", 
+            query.status, query.limit, query.offset);
         let mut sql = String::from(
             "SELECT id, entry_id, title_cipher, description_cipher, status, priority, 
                     due_date, completed_at, security_level, tags, created_at, updated_at 
@@ -18,14 +20,40 @@ impl TaskRepository {
         if let Some(ref status) = query.status {
             sql.push_str(&format!(" AND status = '{}'", status));
         }
+        
+        if let Some(priority) = query.priority {
+            sql.push_str(&format!(" AND priority = {}", priority));
+        }
+        
+        if let Some(security_level) = query.security_level {
+            sql.push_str(&format!(" AND security_level = {}", security_level));
+        }
+        
+        if let Some(due_after) = query.due_after {
+            sql.push_str(&format!(" AND due_date >= {}", due_after));
+        }
+        
+        if let Some(due_before) = query.due_before {
+            sql.push_str(&format!(" AND due_date <= {}", due_before));
+        }
 
         sql.push_str(" ORDER BY priority DESC, due_date ASC, created_at DESC");
+        
+        // P1-2: 支持分页
+        if let Some(limit) = query.limit {
+            sql.push_str(&format!(" LIMIT {}", limit));
+            if let Some(offset) = query.offset {
+                sql.push_str(&format!(" OFFSET {}", offset));
+            }
+        }
 
+        tracing::debug!("TaskRepository: Executing SQL: {}", sql);
         let mut stmt = conn.prepare(&sql)?;
         let tasks: Vec<Task> = stmt.query_map([], |row| {
             Ok(Self::row_to_task(row))
         })?.filter_map(|r| r.ok()).collect();
 
+        tracing::info!("TaskRepository: Found {} tasks", tasks.len());
         Ok(tasks)
     }
 
@@ -43,7 +71,8 @@ impl TaskRepository {
 
     /// 创建 Task
     pub fn create(conn: &Connection, task: &Task, title_cipher: &[u8], desc_cipher: Option<&[u8]>) -> AppResult<()> {
-        conn.execute(
+        tracing::info!("TaskRepository: Creating task with id={}, title={}", task.id, task.title);
+        let result = conn.execute(
             "INSERT INTO tasks (id, entry_id, title_cipher, description_cipher, status, priority, 
                                due_date, security_level, tags, created_at, updated_at) 
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -60,8 +89,17 @@ impl TaskRepository {
                 task.created_at,
                 task.updated_at,
             ],
-        )?;
-        Ok(())
+        );
+        match result {
+            Ok(rows) => {
+                tracing::info!("TaskRepository: Task created successfully, {} rows affected", rows);
+                Ok(())
+            }
+            Err(e) => {
+                tracing::error!("TaskRepository: Failed to create task: {}", e);
+                Err(e.into())
+            }
+        }
     }
 
     /// 更新 Task

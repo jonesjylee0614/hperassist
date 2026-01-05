@@ -3,14 +3,11 @@
  * 
  * 提供与 FSM 后端交互的功能
  */
-import { ref, reactive, computed } from 'vue'
+import { ref } from 'vue'
 import { invoke } from '@/api/bridge'
 import type {
-  ClassifyIntentRequest,
   ClassifyIntentResponse,
-  ExecuteIntentRequest,
   ExecuteIntentResponse,
-  ClarifyRequest,
   ClarifyResponse,
   FlowStateRequest,
   FlowStateResponse,
@@ -62,17 +59,33 @@ export function useFsm(sessionId?: string) {
     error.value = null
 
     try {
-      const request: ClassifyIntentRequest = {
-        sessionId: activeSessionId.value,
+      // 使用 snake_case 键名以匹配 Rust 后端
+      const request = {
+        session_id: activeSessionId.value,
         input,
         context: context ? {
-          recentMessages: context.recentMessages || [],
-          activeFlowId: context.activeFlowId,
-          lastIntent: lastIntent.value?.domain,
+          recent_messages: context.recentMessages || [],
+          active_flow_id: context.activeFlowId,
+          last_intent: lastIntent.value?.domain,
         } : undefined,
       }
 
-      const response = await invoke<ClassifyIntentResponse>('fsm_classify_intent', request)
+      const rawResponse = await invoke<any>('fsm_classify_intent', request)
+      
+      // 处理 snake_case 响应（HTTP API 返回 snake_case）
+      const response: ClassifyIntentResponse = {
+        success: rawResponse.success,
+        result: rawResponse.result,
+        needsDisambiguation: rawResponse.needs_disambiguation ?? rawResponse.needsDisambiguation ?? false,
+        clarification: rawResponse.clarification ? {
+          question: rawResponse.clarification.question,
+          options: rawResponse.clarification.options,
+          defaultOption: rawResponse.clarification.default_option ?? rawResponse.clarification.defaultOption,
+          clarificationType: rawResponse.clarification.clarification_type ?? rawResponse.clarification.clarificationType,
+        } : undefined,
+        traceId: rawResponse.trace_id ?? rawResponse.traceId,
+        error: rawResponse.error,
+      }
       
       lastTraceId.value = response.traceId || null
       
@@ -111,8 +124,9 @@ export function useFsm(sessionId?: string) {
     error.value = null
 
     try {
-      const request: ExecuteIntentRequest = {
-        sessionId: activeSessionId.value,
+      // 使用 snake_case 键名以匹配 Rust 后端
+      const request = {
+        session_id: activeSessionId.value,
         intent,
         confirmed,
       }
@@ -146,11 +160,12 @@ export function useFsm(sessionId?: string) {
     error.value = null
 
     try {
-      const request: ClarifyRequest = {
-        sessionId: activeSessionId.value,
-        clarificationId,
+      // 使用 snake_case 键名以匹配 Rust 后端
+      const request = {
+        session_id: activeSessionId.value,
+        clarification_id: clarificationId,
         response,
-        selectedOption,
+        selected_option: selectedOption,
       }
 
       const result = await invoke<ClarifyResponse>('fsm_clarify', request)
@@ -215,8 +230,9 @@ export function useFsm(sessionId?: string) {
     error.value = null
 
     try {
-      const request: FlowStateRequest = {
-        sessionId: activeSessionId.value,
+      // 使用 snake_case 键名以匹配 Rust 后端
+      const request = {
+        session_id: activeSessionId.value,
         action,
       }
 
@@ -288,11 +304,12 @@ export function useFsm(sessionId?: string) {
     error.value = null
 
     try {
-      const request: TraceQueryRequest = {
-        sessionId: query?.sessionId || activeSessionId.value,
-        traceId: query?.traceId,
-        startTime: query?.startTime,
-        endTime: query?.endTime,
+      // 使用 snake_case 键名以匹配 Rust 后端
+      const request = {
+        session_id: query?.sessionId || activeSessionId.value,
+        trace_id: query?.traceId,
+        start_time: query?.startTime,
+        end_time: query?.endTime,
         limit: query?.limit || 50,
       }
 

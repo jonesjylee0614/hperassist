@@ -15,7 +15,8 @@
 use crate::error::AppResult;
 use crate::db::Database;
 use crate::db::models::entry::{Entry, EntryListQuery};
-use crate::db::repository::EntryRepository;
+use crate::db::models::task::TaskListQuery;
+use crate::db::repository::{EntryRepository, TaskRepository};
 use crate::llm::cloud::bailian::{BailianClient, Message, get_api_key_from_env};
 use super::types::*;
 
@@ -272,17 +273,18 @@ impl IntentRouter {
                 if let Some(db) = db {
                     let conn = db.get_conn()?;
                     
-                    let list_query = EntryListQuery {
-                        entry_type: Some("task".to_string()),
-                        page: Some(1),
-                        page_size: Some(50),
+                    // P1-1 修复：从 tasks 表查询，而不是从 entries 表查询
+                    let list_query = TaskListQuery {
+                        status: None, // 查询所有状态的任务
+                        limit: Some(50),
+                        offset: Some(0),
                         ..Default::default()
                     };
                     
-                    match EntryRepository::list(&conn, &list_query) {
-                        Ok(result) => {
-                            let count = result.entries.len();
-                            let total = result.total;
+                    match TaskRepository::list(&conn, &list_query) {
+                        Ok(tasks) => {
+                            let count = tasks.len();
+                            let total = count as i64;
                             
                             // 生成友好的消息，包含任务列表
                             let message = if count == 0 {
@@ -292,15 +294,23 @@ impl IntentRouter {
                                 
                                 // 显示前10条任务
                                 let display_count = std::cmp::min(count, 10);
-                                for (i, task) in result.entries.iter().take(display_count).enumerate() {
+                                for (i, task) in tasks.iter().take(display_count).enumerate() {
                                     // 截取内容摘要，最多50字符
-                                    let content_preview: String = task.content
+                                    let title_preview: String = task.title
                                         .chars()
                                         .take(50)
                                         .collect();
-                                    let ellipsis = if task.content.chars().count() > 50 { "..." } else { "" };
+                                    let ellipsis = if task.title.chars().count() > 50 { "..." } else { "" };
                                     
-                                    msg.push_str(&format!("{}. ✅ {}{}\n", i + 1, content_preview, ellipsis));
+                                    // 显示任务状态图标
+                                    let status_icon = match task.status.as_str() {
+                                        "completed" => "✅",
+                                        "in_progress" => "🔄",
+                                        "cancelled" => "❌",
+                                        _ => "⬜", // pending
+                                    };
+                                    
+                                    msg.push_str(&format!("{}. {} {}{}\n", i + 1, status_icon, title_preview, ellipsis));
                                 }
                                 
                                 // 如果还有更多任务
@@ -317,10 +327,15 @@ impl IntentRouter {
                                 data: Some(serde_json::json!({
                                     "type": "task_list",
                                     "count": count,
-                                    "total": result.total,
-                                    "tasks": result.entries.iter().map(|t| serde_json::json!({
+                                    "total": total,
+                                    "tasks": tasks.iter().map(|t| serde_json::json!({
                                         "id": t.id,
-                                        "content": t.content,
+                                        "title": t.title,
+                                        "content": t.title, // 向后兼容：保留 content 字段
+                                        "status": t.status,
+                                        "priority": t.priority,
+                                        "due_date": t.due_date,
+                                        "created_at": t.created_at,
                                     })).collect::<Vec<_>>(),
                                 })),
                                 suggestions: if count > 0 {

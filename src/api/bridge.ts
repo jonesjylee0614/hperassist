@@ -163,7 +163,7 @@ async function httpInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
     'set_skill_enabled': { method: 'PUT', path: '/api/skills/{skill_id}/enabled' },
     'generate_skill_prompt': { method: 'POST', path: '/api/skills/prompt' },
     'get_skill_stats': { method: 'GET', path: '/api/skills/stats' },
-    // AI Chat V2 (带会话管理)
+    // AI Chat V2 (带会话管理) - 主要入口
     'ai_chat_v2': { method: 'POST', path: '/api/ai/chat/v2' },
     // FSM 命令 (新对话状态机)
     'fsm_classify_intent': { method: 'POST', path: '/api/fsm/intent/classify' },

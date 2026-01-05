@@ -365,6 +365,8 @@ impl SessionManager {
                     messages: serde_json::from_str(&messages_json).unwrap_or_default(),
                     list_context: list_context_json
                         .and_then(|s| serde_json::from_str(&s).ok()),
+                    // pending_intent 只在内存中缓存，不持久化（短期数据，5分钟过期）
+                    pending_intent: None,
                     created_at: row.get(4)?,
                     updated_at: row.get(5)?,
                     expires_at: row.get(6)?,
@@ -373,6 +375,52 @@ impl SessionManager {
         ).map_err(|_| AppError::NotFound(format!("Session not found: {}", session_id)))?;
         
         Ok(session)
+    }
+
+    /// 设置待完成意图
+    pub async fn set_pending_intent(
+        &self,
+        session_id: &str,
+        pending_intent: super::types::PendingIntent,
+    ) -> AppResult<Session> {
+        let mut session = self.get_session(session_id).await?;
+        session.set_pending_intent(pending_intent);
+        self.update_session(&session).await?;
+        Ok(session)
+    }
+
+    /// 清除待完成意图
+    pub async fn clear_pending_intent(&self, session_id: &str) -> AppResult<Session> {
+        let mut session = self.get_session(session_id).await?;
+        session.clear_pending_intent();
+        self.update_session(&session).await?;
+        Ok(session)
+    }
+
+    /// 获取待完成意图
+    pub async fn get_pending_intent(
+        &self,
+        session_id: &str,
+    ) -> AppResult<Option<super::types::PendingIntent>> {
+        let session = self.get_session(session_id).await?;
+        Ok(session.get_pending_intent().cloned())
+    }
+
+    /// 填充待完成意图的参数
+    pub async fn fill_pending_argument(
+        &self,
+        session_id: &str,
+        field: &str,
+        value: serde_json::Value,
+    ) -> AppResult<Option<super::types::PendingIntent>> {
+        let mut session = self.get_session(session_id).await?;
+        if let Some(pending) = session.get_pending_intent_mut() {
+            pending.fill_argument(field, value);
+            let result = pending.clone();
+            self.update_session(&session).await?;
+            return Ok(Some(result));
+        }
+        Ok(None)
     }
 }
 

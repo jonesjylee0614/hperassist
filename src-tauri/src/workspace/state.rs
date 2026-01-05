@@ -116,9 +116,13 @@ impl WorkspaceState {
 
     /// 应用任务 Effect
     async fn apply_task_effect(&self, effect: &Effect) -> AppResult<EffectResult> {
+        tracing::info!("WorkspaceState: Applying task effect: operation={:?}, resource_type={}, data={:?}", 
+            effect.operation, effect.resource_type, effect.data);
         match effect.operation {
             EffectOperation::Create => {
+                tracing::info!("WorkspaceState: Creating task with data: {:?}", effect.data);
                 let id = self.task_adapter.create(&effect.data).await?;
+                tracing::info!("WorkspaceState: Task created successfully with id: {}", id);
                 Ok(EffectResult {
                     effect_id: effect.id.clone(),
                     success: true,

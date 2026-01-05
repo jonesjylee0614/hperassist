@@ -5,9 +5,8 @@
 //! - 多候选输出
 //! - 澄清需求判断
 
-use std::sync::Arc;
 use std::collections::HashMap;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::prompt_templates::{IntentClassifyPrompt, SlotSchema};
 use super::slot_extractor::SlotExtractor;
@@ -405,8 +404,10 @@ impl IntentClassifierV2 {
             IntentDomain::Task => "task",
             IntentDomain::Calendar => "calendar",
             IntentDomain::Note => "note",
+            IntentDomain::Entry => "entry",
             IntentDomain::Search => "search",
             IntentDomain::Device => "device",
+            IntentDomain::System => "system",
             IntentDomain::Chat => "chat",
             IntentDomain::Unknown => "unknown",
         }

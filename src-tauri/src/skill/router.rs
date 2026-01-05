@@ -55,6 +55,9 @@ pub struct RouteResult {
     pub decision: RouteDecision,
     pub candidates_count: usize,
     pub processing_time_ms: u64,
+    /// 最高分的候选（用于pending_intent设置）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_candidate: Option<SkillCandidate>,
 }
 
 /// 路由配置
@@ -100,7 +103,8 @@ impl Default for RouterConfig {
 
 /// 技能路由器 - 两阶段路由
 pub struct SkillRouter {
-    registry: Arc<RwLock<SkillRegistry>>,
+    /// 技能注册表（公开以供外部访问）
+    pub registry: Arc<RwLock<SkillRegistry>>,
     config: RouterConfig,
 }
 
@@ -137,6 +141,7 @@ impl SkillRouter {
                 },
                 candidates_count: 0,
                 processing_time_ms: start.elapsed().as_millis() as u64,
+                top_candidate: None,
             });
         }
 
@@ -152,6 +157,7 @@ impl SkillRouter {
             decision,
             candidates_count: candidates.len(),
             processing_time_ms: start.elapsed().as_millis() as u64,
+            top_candidate: candidates.first().cloned(),
         })
     }
 
@@ -179,6 +185,7 @@ impl SkillRouter {
                 },
                 candidates_count: 0,
                 processing_time_ms: start.elapsed().as_millis() as u64,
+                top_candidate: None,
             });
         }
 
@@ -200,6 +207,7 @@ impl SkillRouter {
             decision,
             candidates_count: candidates.len(),
             processing_time_ms: start.elapsed().as_millis() as u64,
+            top_candidate: candidates.first().cloned(),
         })
     }
 
@@ -706,6 +714,7 @@ impl SkillRouter {
                 },
                 candidates_count: 0,
                 processing_time_ms: start.elapsed().as_millis() as u64,
+                top_candidate: None,
             });
         }
 
@@ -728,6 +737,7 @@ impl SkillRouter {
             decision,
             candidates_count: candidates.len(),
             processing_time_ms: start.elapsed().as_millis() as u64,
+            top_candidate: candidates.first().cloned(),
         })
     }
 }

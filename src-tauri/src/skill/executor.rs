@@ -1,6 +1,9 @@
 //! Skill 执行器
 //!
 //! 负责执行 SkillCall 并返回 SkillResult
+//!
+//! Phase 1 重构：集成 SkillHandler trait 系统
+//! P2-2 重构：集成 EffectsManager 和 TaskService
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,16 +14,22 @@ use super::registry::SkillRegistry;
 use super::validator::ArgumentValidator;
 use super::trace::{TraceContext, DefaultRedactionStrategy, RedactionStrategy};
 use super::types::*;
+use super::handler::{BoxedHandler, ExecutionContext as HandlerContext};
+use super::handlers::register_builtin_handlers;
+use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::policy::engine::{PolicyEngine, PolicyDecision};
 use crate::policy::actions::PolicyAction;
 use crate::security::SecurityLevel;
+use crate::effects::{Effect, EffectOperation, EffectsManager};
+use crate::services::TaskService;
+use crate::intent::ExecutionResult;
 
-/// Skill 执行函数类型
-pub type SkillHandler = Box<dyn Fn(&SkillCall) -> AppResult<serde_json::Value> + Send + Sync>;
+/// Skill 执行函数类型（旧版，保持向后兼容）
+pub type SkillHandlerFn = Box<dyn Fn(&SkillCall) -> AppResult<serde_json::Value> + Send + Sync>;
 
-/// 异步 Skill 执行函数类型
-pub type AsyncSkillHandler = Box<
+/// 异步 Skill 执行函数类型（旧版，保持向后兼容）
+pub type AsyncSkillHandlerFn = Box<
     dyn Fn(SkillCall) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<serde_json::Value>> + Send>>
         + Send
         + Sync,
@@ -40,19 +49,38 @@ pub struct SkillExecutor {
     /// 脱敏策略
     redaction_strategy: Box<dyn RedactionStrategy>,
 
-    /// 同步执行处理器
-    handlers: HashMap<String, SkillHandler>,
+    /// 同步执行处理器（旧版）
+    handlers: HashMap<String, SkillHandlerFn>,
 
-    /// 异步执行处理器
-    async_handlers: HashMap<String, AsyncSkillHandler>,
+    /// 异步执行处理器（旧版）
+    async_handlers: HashMap<String, AsyncSkillHandlerFn>,
+
+    /// Phase 1: 新的 SkillHandler trait 处理器
+    skill_handlers: HashMap<String, BoxedHandler>,
 
     /// 幂等键缓存（用于防止重复执行）
     idempotency_cache: Arc<RwLock<HashMap<String, SkillResult>>>,
+
+    /// P2-2: EffectsManager 集成
+    effects_manager: Option<Arc<EffectsManager>>,
+
+    /// P2-2: TaskService 集成
+    task_service: Option<Arc<TaskService>>,
+
+    /// 数据库连接
+    database: Option<Arc<Database>>,
 }
 
 impl SkillExecutor {
     /// 创建新的执行器
     pub fn new(skill_registry: Arc<RwLock<SkillRegistry>>) -> Self {
+        // 注册内置 handlers
+        let builtin_handlers = register_builtin_handlers();
+        let mut skill_handlers = HashMap::new();
+        for handler in builtin_handlers {
+            skill_handlers.insert(handler.skill_id().to_string(), handler);
+        }
+
         Self {
             skill_registry,
             argument_validator: ArgumentValidator::new(),
@@ -60,18 +88,45 @@ impl SkillExecutor {
             redaction_strategy: Box::new(DefaultRedactionStrategy::new()),
             handlers: HashMap::new(),
             async_handlers: HashMap::new(),
+            skill_handlers,
             idempotency_cache: Arc::new(RwLock::new(HashMap::new())),
+            effects_manager: None,
+            task_service: None,
+            database: None,
         }
     }
 
-    /// 注册同步处理器
-    pub fn register_handler(&mut self, skill_id: impl Into<String>, handler: SkillHandler) {
+    /// P2-2: 设置 EffectsManager
+    pub fn with_effects_manager(mut self, effects_manager: Arc<EffectsManager>) -> Self {
+        self.effects_manager = Some(effects_manager);
+        self
+    }
+
+    /// P2-2: 设置 TaskService
+    pub fn with_task_service(mut self, task_service: Arc<TaskService>) -> Self {
+        self.task_service = Some(task_service);
+        self
+    }
+
+    /// 设置数据库连接
+    pub fn with_database(mut self, database: Arc<Database>) -> Self {
+        self.database = Some(database);
+        self
+    }
+
+    /// 注册同步处理器（旧版 API）
+    pub fn register_handler(&mut self, skill_id: impl Into<String>, handler: SkillHandlerFn) {
         self.handlers.insert(skill_id.into(), handler);
     }
 
-    /// 注册异步处理器
-    pub fn register_async_handler(&mut self, skill_id: impl Into<String>, handler: AsyncSkillHandler) {
+    /// 注册异步处理器（旧版 API）
+    pub fn register_async_handler(&mut self, skill_id: impl Into<String>, handler: AsyncSkillHandlerFn) {
         self.async_handlers.insert(skill_id.into(), handler);
+    }
+
+    /// Phase 1: 注册新的 SkillHandler
+    pub fn register_skill_handler(&mut self, handler: BoxedHandler) {
+        self.skill_handlers.insert(handler.skill_id().to_string(), handler);
     }
 
     /// 执行 SkillCall
@@ -224,19 +279,51 @@ impl SkillExecutor {
         skill: &Skill,
         trace: &mut TraceContext,
     ) -> AppResult<serde_json::Value> {
-        // 检查是否有异步处理器
+        // Phase 1: 优先使用新的 SkillHandler trait 系统
+        if let Some(handler) = self.skill_handlers.get(&call.skill_id) {
+            trace.log("using_skill_handler", serde_json::json!({
+                "skill_id": &call.skill_id
+            }));
+            
+            // 构建执行上下文
+            if let (Some(db), Some(em)) = (&self.database, &self.effects_manager) {
+                let ctx = HandlerContext::new(
+                    &call.trace_id,
+                    call.caller_context.session_id.as_deref().unwrap_or("system"),
+                    db.clone(),
+                    em.clone(),
+                ).with_dry_run(call.dry_run);
+                
+                let result = handler.execute(&ctx, &call.arguments).await?;
+                
+                // 将 ExecutionResult 转换为 serde_json::Value
+                return Ok(serde_json::json!({
+                    "success": result.success,
+                    "message": result.message,
+                    "data": result.data,
+                    "suggestions": result.suggestions,
+                }));
+            } else {
+                trace.log("skill_handler_fallback", serde_json::json!({
+                    "reason": "missing_database_or_effects_manager"
+                }));
+                // 如果没有数据库或 EffectsManager，回退到旧的执行方式
+            }
+        }
+
+        // 检查是否有异步处理器（旧版）
         if let Some(handler) = self.async_handlers.get(&call.skill_id) {
             trace.log("using_async_handler", serde_json::json!({}));
             return handler(call.clone()).await;
         }
 
-        // 检查是否有同步处理器
+        // 检查是否有同步处理器（旧版）
         if let Some(handler) = self.handlers.get(&call.skill_id) {
             trace.log("using_sync_handler", serde_json::json!({}));
             return handler(call);
         }
 
-        // 使用内置处理器
+        // 使用内置处理器（后备）
         self.execute_builtin_skill(call, skill, trace).await
     }
 
@@ -296,6 +383,7 @@ impl SkillExecutor {
                     "message": "获取记录列表"
                 }))
             }
+            // P2-2: 写操作走 EffectsManager
             "builtin.create_entry" => {
                 let content = call.arguments.get("content")
                     .and_then(|c| c.as_str())
@@ -304,61 +392,229 @@ impl SkillExecutor {
                     .and_then(|t| t.as_str())
                     .unwrap_or("note");
                 
-                // 实际应该调用 entry 仓库创建记录
-                let entry_id = uuid::Uuid::new_v4().to_string();
-                Ok(serde_json::json!({
-                    "type": "entry_created",
-                    "entry_id": entry_id,
-                    "content": content,
-                    "entry_type": entry_type,
-                    "message": "记录已创建"
-                }))
+                // 使用 EffectsManager
+                if let Some(em) = &self.effects_manager {
+                    let trace_id = call.trace_id.clone();
+                    let plan_id = uuid::Uuid::new_v4().to_string();
+                    let session_id = &call.caller_context.original_input;
+                    
+                    let data = serde_json::json!({
+                        "content": content,
+                        "entry_type": entry_type,
+                        "security_level": 1,
+                    });
+                    
+                    let mut effect = Effect::new(
+                        &plan_id,
+                        &trace_id,
+                        session_id,
+                        EffectOperation::Create,
+                        "entry",
+                        data,
+                    );
+                    
+                    match em.apply(&mut effect).await {
+                        Ok(result) => Ok(serde_json::json!({
+                            "type": "entry_created",
+                            "entry_id": result.created_id,
+                            "content": content,
+                            "entry_type": entry_type,
+                            "message": result.message
+                        })),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    // 后备：模拟执行
+                    let entry_id = uuid::Uuid::new_v4().to_string();
+                    Ok(serde_json::json!({
+                        "type": "entry_created",
+                        "entry_id": entry_id,
+                        "content": content,
+                        "entry_type": entry_type,
+                        "message": "记录已创建（模拟）"
+                    }))
+                }
             }
+            // P2-2: 写操作走 EffectsManager
             "builtin.create_task" => {
                 let title = call.arguments.get("title")
                     .and_then(|t| t.as_str())
                     .unwrap_or("");
+                let description = call.arguments.get("description")
+                    .and_then(|d| d.as_str());
+                let priority = call.arguments.get("priority")
+                    .and_then(|p| p.as_i64());
+                let due_date = call.arguments.get("due_date")
+                    .and_then(|d| d.as_i64())
+                    .or_else(|| call.arguments.get("due_time").and_then(|d| d.as_i64()));
                 
-                let task_id = uuid::Uuid::new_v4().to_string();
-                Ok(serde_json::json!({
-                    "type": "task_created",
-                    "task_id": task_id,
-                    "title": title,
-                    "message": format!("任务已创建: {}", title)
-                }))
+                // 使用 EffectsManager
+                if let Some(em) = &self.effects_manager {
+                    let trace_id = call.trace_id.clone();
+                    let plan_id = uuid::Uuid::new_v4().to_string();
+                    let session_id = &call.caller_context.original_input;
+                    
+                    let mut data = serde_json::json!({
+                        "title": title,
+                        "status": "pending",
+                    });
+                    
+                    if let Some(desc) = description {
+                        data["description"] = serde_json::json!(desc);
+                    }
+                    if let Some(p) = priority {
+                        data["priority"] = serde_json::json!(p);
+                    }
+                    if let Some(dd) = due_date {
+                        data["due_date"] = serde_json::json!(dd);
+                    }
+                    
+                    let mut effect = Effect::new(
+                        &plan_id,
+                        &trace_id,
+                        session_id,
+                        EffectOperation::Create,
+                        "task",
+                        data,
+                    );
+                    
+                    tracing::info!("SkillExecutor: Applying effect for create_task, title={}", title);
+                    match em.apply(&mut effect).await {
+                        Ok(result) => {
+                            tracing::info!("SkillExecutor: Task created successfully, task_id={:?}", result.created_id);
+                            Ok(serde_json::json!({
+                                "type": "task_created",
+                                "task_id": result.created_id,
+                                "title": title,
+                                "message": format!("✅ 已创建任务「{}」", title)
+                            }))
+                        }
+                        Err(e) => {
+                            tracing::error!("SkillExecutor: Failed to create task: {}", e);
+                            Err(e)
+                        }
+                    }
+                } else {
+                    // 后备：模拟执行
+                    let task_id = uuid::Uuid::new_v4().to_string();
+                    Ok(serde_json::json!({
+                        "type": "task_created",
+                        "task_id": task_id,
+                        "title": title,
+                        "message": format!("任务已创建（模拟）: {}", title)
+                    }))
+                }
             }
+            // P2-2: 写操作走 EffectsManager
             "builtin.complete_task" => {
                 let task_id = call.arguments.get("task_id")
                     .and_then(|t| t.as_str())
                     .unwrap_or("");
                 
-                Ok(serde_json::json!({
-                    "type": "task_completed",
-                    "task_id": task_id,
-                    "message": "任务已完成"
-                }))
+                if let Some(em) = &self.effects_manager {
+                    let trace_id = call.trace_id.clone();
+                    let plan_id = uuid::Uuid::new_v4().to_string();
+                    let session_id = &call.caller_context.original_input;
+                    
+                    let mut effect = Effect::new(
+                        &plan_id,
+                        &trace_id,
+                        session_id,
+                        EffectOperation::Complete,
+                        "task",
+                        serde_json::json!({}),
+                    );
+                    effect.resource_id = Some(task_id.to_string());
+                    
+                    match em.apply(&mut effect).await {
+                        Ok(result) => Ok(serde_json::json!({
+                            "type": "task_completed",
+                            "task_id": task_id,
+                            "message": result.message
+                        })),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(serde_json::json!({
+                        "type": "task_completed",
+                        "task_id": task_id,
+                        "message": "任务已完成（模拟）"
+                    }))
+                }
             }
+            // P2-2: 写操作走 EffectsManager
             "builtin.update_entry" => {
                 let entry_id = call.arguments.get("entry_id")
                     .and_then(|e| e.as_str())
                     .unwrap_or("");
                 
-                Ok(serde_json::json!({
-                    "type": "entry_updated",
-                    "entry_id": entry_id,
-                    "message": "记录已更新"
-                }))
+                if let Some(em) = &self.effects_manager {
+                    let trace_id = call.trace_id.clone();
+                    let plan_id = uuid::Uuid::new_v4().to_string();
+                    let session_id = &call.caller_context.original_input;
+                    
+                    let mut effect = Effect::new(
+                        &plan_id,
+                        &trace_id,
+                        session_id,
+                        EffectOperation::Update,
+                        "entry",
+                        call.arguments.clone(),
+                    );
+                    effect.resource_id = Some(entry_id.to_string());
+                    
+                    match em.apply(&mut effect).await {
+                        Ok(result) => Ok(serde_json::json!({
+                            "type": "entry_updated",
+                            "entry_id": entry_id,
+                            "message": result.message
+                        })),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(serde_json::json!({
+                        "type": "entry_updated",
+                        "entry_id": entry_id,
+                        "message": "记录已更新（模拟）"
+                    }))
+                }
             }
+            // P2-2: 写操作走 EffectsManager
             "builtin.delete_entry" => {
                 let entry_id = call.arguments.get("entry_id")
                     .and_then(|e| e.as_str())
                     .unwrap_or("");
                 
-                Ok(serde_json::json!({
-                    "type": "entry_deleted",
-                    "entry_id": entry_id,
-                    "message": "记录已删除"
-                }))
+                if let Some(em) = &self.effects_manager {
+                    let trace_id = call.trace_id.clone();
+                    let plan_id = uuid::Uuid::new_v4().to_string();
+                    let session_id = &call.caller_context.original_input;
+                    
+                    let mut effect = Effect::new(
+                        &plan_id,
+                        &trace_id,
+                        session_id,
+                        EffectOperation::Delete,
+                        "entry",
+                        serde_json::json!({}),
+                    );
+                    effect.resource_id = Some(entry_id.to_string());
+                    
+                    match em.apply(&mut effect).await {
+                        Ok(result) => Ok(serde_json::json!({
+                            "type": "entry_deleted",
+                            "entry_id": entry_id,
+                            "message": result.message
+                        })),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(serde_json::json!({
+                        "type": "entry_deleted",
+                        "entry_id": entry_id,
+                        "message": "记录已删除（模拟）"
+                    }))
+                }
             }
             "builtin.get_insights" => {
                 let time_range = call.arguments.get("time_range")

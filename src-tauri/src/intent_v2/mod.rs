@@ -4,10 +4,6 @@
 //! - LLM 意图分类器
 //! - 槽位提取器
 //! - Prompt 模板管理
-//!
-//! 注意：部分功能尚未完全集成，待后续集成后移除 allow(dead_code)
-
-#![allow(dead_code)]
 
 mod classifier;
 mod slot_extractor;

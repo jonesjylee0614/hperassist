@@ -15,12 +15,73 @@ pub struct Session {
     pub messages: Vec<SessionMessage>,
     /// 当前列表上下文（用于多轮交互）
     pub list_context: Option<ListContext>,
+    /// 待完成的意图（用于多轮参数收集）
+    pub pending_intent: Option<PendingIntent>,
     /// 创建时间
     pub created_at: i64,
     /// 更新时间
     pub updated_at: i64,
     /// 过期时间
     pub expires_at: i64,
+}
+
+/// 待完成的意图（用于多轮参数收集）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingIntent {
+    /// 技能 ID
+    pub skill_id: String,
+    /// 缺失的必填字段
+    pub missing_fields: Vec<String>,
+    /// 已收集的参数
+    pub collected_args: serde_json::Value,
+    /// 原始输入
+    pub original_input: String,
+    /// 当前正在收集的字段
+    pub current_field: Option<String>,
+    /// 创建时间
+    pub created_at: i64,
+}
+
+impl PendingIntent {
+    /// 创建新的待完成意图
+    pub fn new(skill_id: &str, missing_fields: Vec<String>, original_input: &str) -> Self {
+        let current_field = missing_fields.first().cloned();
+        Self {
+            skill_id: skill_id.to_string(),
+            missing_fields,
+            collected_args: serde_json::json!({}),
+            original_input: original_input.to_string(),
+            current_field,
+            created_at: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    /// 填充参数
+    pub fn fill_argument(&mut self, field: &str, value: serde_json::Value) {
+        if let serde_json::Value::Object(ref mut map) = self.collected_args {
+            map.insert(field.to_string(), value);
+        }
+        // 从缺失字段中移除
+        self.missing_fields.retain(|f| f != field);
+        // 更新当前字段
+        self.current_field = self.missing_fields.first().cloned();
+    }
+
+    /// 检查是否已收集完所有参数
+    pub fn is_complete(&self) -> bool {
+        self.missing_fields.is_empty()
+    }
+
+    /// 获取下一个需要收集的字段
+    pub fn next_field(&self) -> Option<&str> {
+        self.current_field.as_deref()
+    }
+
+    /// 检查是否已过期（超过 5 分钟）
+    pub fn is_expired(&self) -> bool {
+        let now = chrono::Utc::now().timestamp_millis();
+        now - self.created_at > 5 * 60 * 1000
+    }
 }
 
 impl Session {
@@ -35,6 +96,7 @@ impl Session {
             user_id: None,
             messages: Vec::new(),
             list_context: None,
+            pending_intent: None,
             created_at: now,
             updated_at: now,
             expires_at,
@@ -62,6 +124,33 @@ impl Session {
     pub fn clear_list_context(&mut self) {
         self.list_context = None;
         self.updated_at = chrono::Utc::now().timestamp_millis();
+    }
+
+    /// 设置待完成意图
+    pub fn set_pending_intent(&mut self, intent: PendingIntent) {
+        self.pending_intent = Some(intent);
+        self.updated_at = chrono::Utc::now().timestamp_millis();
+    }
+
+    /// 清除待完成意图
+    pub fn clear_pending_intent(&mut self) {
+        self.pending_intent = None;
+        self.updated_at = chrono::Utc::now().timestamp_millis();
+    }
+
+    /// 获取待完成意图（如果未过期）
+    pub fn get_pending_intent(&self) -> Option<&PendingIntent> {
+        self.pending_intent.as_ref().filter(|p| !p.is_expired())
+    }
+
+    /// 获取可变的待完成意图
+    pub fn get_pending_intent_mut(&mut self) -> Option<&mut PendingIntent> {
+        if let Some(ref mut p) = self.pending_intent {
+            if !p.is_expired() {
+                return Some(p);
+            }
+        }
+        None
     }
 
     /// 检查是否过期

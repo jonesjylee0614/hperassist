@@ -104,6 +104,9 @@ pub struct FlowState {
     pub plan: Option<AgentPlan>,
     /// 计划执行进度
     pub plan_step_index: Option<u32>,
+    /// P2-1: v3 Planner 的 pending_plan（JSON 字符串）
+    #[serde(default)]
+    pub pending_plan: Option<String>,
 
     // === 生命周期 ===
     /// 创建时间
@@ -148,6 +151,7 @@ impl FlowState {
             current_slot: None,
             plan: None,
             plan_step_index: None,
+            pending_plan: None, // P2-1
             created_at: now,
             updated_at: now,
             expires_at,

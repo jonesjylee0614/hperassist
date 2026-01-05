@@ -110,11 +110,7 @@ pub async fn get_today_schedule(
     let conn = db.get_conn()?;
     let query = TaskListQuery {
         status: Some("pending".to_string()),
-        priority: None,
-        due_after: None,
-        due_before: None,
-        security_level: None,
-        tags: None,
+        ..Default::default()
     };
     
     let tasks = TaskRepository::list(&conn, &query)?;

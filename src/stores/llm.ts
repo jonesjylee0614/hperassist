@@ -473,6 +473,13 @@ export const useLLMStore = defineStore('llm', () => {
     messages.value = messages.value.filter(m => m.id !== id)
   }
 
+  /**
+   * P2-3: 直接添加消息（用于表单提交后显示结果）
+   */
+  function addMessage(message: ChatMessage) {
+    messages.value.push(message)
+  }
+
   function reset() {
     messages.value = []
     loading.value = false
@@ -550,6 +557,7 @@ export const useLLMStore = defineStore('llm', () => {
     loadConfig,
     clearMessages,
     removeMessage,
+    addMessage,
     reset,
     newSession,
     getSessionId,

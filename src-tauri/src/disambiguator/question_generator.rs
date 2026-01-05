@@ -4,7 +4,6 @@
 
 use super::strategy::ClarificationType;
 use crate::conversation::types::*;
-use crate::error::AppResult;
 
 /// 问题生成器
 pub struct QuestionGenerator;
@@ -209,11 +208,11 @@ impl QuestionGenerator {
     fn domain_label(domain: &IntentDomain) -> String {
         match domain {
             IntentDomain::Task => "创建任务".to_string(),
-            IntentDomain::Note => "记录笔记".to_string(),
+            IntentDomain::Note | IntentDomain::Entry => "记录笔记".to_string(),
             IntentDomain::Calendar => "添加日程".to_string(),
             IntentDomain::Search => "搜索".to_string(),
             IntentDomain::Chat => "聊聊".to_string(),
-            IntentDomain::Device => "系统设置".to_string(),
+            IntentDomain::Device | IntentDomain::System => "系统设置".to_string(),
             IntentDomain::Unknown => "其他".to_string(),
         }
     }
@@ -223,10 +222,12 @@ impl QuestionGenerator {
         match domain {
             IntentDomain::Task => "task".to_string(),
             IntentDomain::Note => "note".to_string(),
+            IntentDomain::Entry => "entry".to_string(),
             IntentDomain::Calendar => "calendar".to_string(),
             IntentDomain::Search => "search".to_string(),
             IntentDomain::Chat => "chat".to_string(),
             IntentDomain::Device => "device".to_string(),
+            IntentDomain::System => "system".to_string(),
             IntentDomain::Unknown => "unknown".to_string(),
         }
     }

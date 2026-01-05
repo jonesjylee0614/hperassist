@@ -4,14 +4,17 @@
 
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use serde::{Deserialize, Serialize};
 
 use super::fsm::{ConversationFsm, FsmEvent};
-use super::guard::{CancelGuard, ConfirmationPolicy, DisambiguateGuard};
+use super::guard::{CancelGuard, ConfirmationPolicy};
 use super::types::*;
 use crate::error::{AppError, AppResult};
 use crate::session::SessionManager;
 use crate::intent_v2::IntentClassifierV2;
 use crate::disambiguator::{QuestionGenerator, DisambiguationStrategy};
+use crate::effects::{Effect, EffectOperation, EffectsManager};
+use crate::flow::FlowManager;
 
 /// Orchestrator 配置
 #[derive(Debug, Clone)]
@@ -37,6 +40,8 @@ impl Default for OrchestratorConfig {
 /// Orchestrator 状态（每个 Session 一个）
 #[derive(Debug, Clone)]
 pub struct OrchestratorState {
+    /// Session ID
+    pub session_id: String,
     /// 状态机
     pub fsm: ConversationFsm,
     /// 当前意图
@@ -50,10 +55,20 @@ pub struct OrchestratorState {
 impl Default for OrchestratorState {
     fn default() -> Self {
         Self {
+            session_id: String::new(),
             fsm: ConversationFsm::new(),
             current_intent: None,
             clarification_count: 0,
             pending_effects: Vec::new(),
+        }
+    }
+}
+
+impl OrchestratorState {
+    pub fn new(session_id: &str) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            ..Default::default()
         }
     }
 }
@@ -68,6 +83,10 @@ pub struct Orchestrator {
     states: RwLock<std::collections::HashMap<String, OrchestratorState>>,
     /// 意图分类器
     classifier: IntentClassifierV2,
+    /// Effects 管理器（可选）
+    effects_manager: Option<Arc<EffectsManager>>,
+    /// Flow 管理器（可选）
+    flow_manager: Option<Arc<FlowManager>>,
 }
 
 impl Orchestrator {
@@ -77,6 +96,8 @@ impl Orchestrator {
             config: OrchestratorConfig::default(),
             states: RwLock::new(std::collections::HashMap::new()),
             classifier: IntentClassifierV2::new(),
+            effects_manager: None,
+            flow_manager: None,
         }
     }
 
@@ -86,6 +107,24 @@ impl Orchestrator {
             config,
             states: RwLock::new(std::collections::HashMap::new()),
             classifier: IntentClassifierV2::new(),
+            effects_manager: None,
+            flow_manager: None,
+        }
+    }
+
+    /// 使用管理器创建 Orchestrator
+    pub fn with_managers(
+        session_manager: Arc<SessionManager>,
+        effects_manager: Arc<EffectsManager>,
+        flow_manager: Arc<FlowManager>,
+    ) -> Self {
+        Self {
+            session_manager,
+            config: OrchestratorConfig::default(),
+            states: RwLock::new(std::collections::HashMap::new()),
+            classifier: IntentClassifierV2::new(),
+            effects_manager: Some(effects_manager),
+            flow_manager: Some(flow_manager),
         }
     }
 
@@ -135,7 +174,7 @@ impl Orchestrator {
         let mut states = self.states.write().await;
         states
             .entry(session_id.to_string())
-            .or_insert_with(OrchestratorState::default)
+            .or_insert_with(|| OrchestratorState::new(session_id))
             .clone()
     }
 
@@ -180,6 +219,11 @@ impl Orchestrator {
 
         match state.fsm.current_state {
             ConversationState::Disambiguate => {
+                // 创建 Flow 以跟踪澄清过程
+                if let Some(flow_manager) = &self.flow_manager {
+                    let _ = flow_manager.create_flow_from_intent(&state.session_id, &intent).await;
+                }
+                
                 // 生成澄清问题
                 let clarification = self.generate_clarification(&intent)?;
                 state.clarification_count += 1;
@@ -210,6 +254,14 @@ impl Orchestrator {
         if state.clarification_count >= self.config.max_clarification_rounds {
             let context = self.make_context(state);
             state.fsm.transition(FsmEvent::Timeout, None, &context);
+            
+            // 取消活跃的 Flow
+            if let Some(flow_manager) = &self.flow_manager {
+                if let Ok(Some(flow)) = flow_manager.get_active_flow(&state.session_id).await {
+                    let _ = flow_manager.cancel_flow(&flow.flow_id).await;
+                }
+            }
+            
             return Ok(OrchestratorResponse::Cancelled {
                 message: "澄清次数过多，已取消操作".to_string(),
             });
@@ -218,6 +270,13 @@ impl Orchestrator {
         // 处理用户回复
         let context = self.make_context(state);
         state.fsm.transition(FsmEvent::UserClarified(input.to_string()), None, &context);
+
+        // 更新 Flow 中的澄清计数
+        if let Some(flow_manager) = &self.flow_manager {
+            if let Ok(Some(flow)) = flow_manager.get_active_flow(&state.session_id).await {
+                let _ = flow_manager.increment_clarification(&flow.flow_id).await;
+            }
+        }
 
         // 用澄清后的信息重新分类
         let enriched_input = self.enrich_input_with_clarification(state, input);
@@ -237,7 +296,8 @@ impl Orchestrator {
             state.fsm.transition(FsmEvent::UserConfirmed, None, &context);
 
             // 执行待确认的 effects
-            let result = self.apply_pending_effects(state).await?;
+            let session_id = state.session_id.clone();
+            let result = self.apply_pending_effects(state, &session_id).await?;
             return Ok(OrchestratorResponse::ExecutionResult {
                 success: true,
                 message: result,
@@ -264,13 +324,25 @@ impl Orchestrator {
     async fn handle_cancel(
         &self,
         state: &mut OrchestratorState,
-        _session_id: &str,
+        session_id: &str,
     ) -> AppResult<OrchestratorResponse> {
         let context = self.make_context(state);
         state.fsm.transition(FsmEvent::UserCancelled, None, &context);
         state.current_intent = None;
         state.clarification_count = 0;
         state.pending_effects.clear();
+
+        // 取消活跃的 Flow
+        if let Some(flow_manager) = &self.flow_manager {
+            if let Ok(Some(flow)) = flow_manager.get_active_flow(session_id).await {
+                let _ = flow_manager.cancel_flow(&flow.flow_id).await;
+            }
+        }
+        
+        // 清理待执行的 Effects
+        if let Some(effects_manager) = &self.effects_manager {
+            effects_manager.clear_pending(session_id).await;
+        }
 
         Ok(OrchestratorResponse::cancelled())
     }
@@ -311,7 +383,15 @@ impl Orchestrator {
         state.fsm.transition(FsmEvent::PlanReady, None, &context);
         state.fsm.transition(FsmEvent::EffectsApplied, None, &context);
 
-        let result = self.execute_intent(intent).await?;
+        let session_id = state.session_id.clone();
+        let result = self.execute_intent(intent, &session_id).await?;
+
+        // 完成活跃的 Flow
+        if let Some(flow_manager) = &self.flow_manager {
+            if let Ok(Some(flow)) = flow_manager.get_active_flow(&session_id).await {
+                let _ = flow_manager.complete_flow(&flow.flow_id).await;
+            }
+        }
 
         Ok(OrchestratorResponse::ExecutionResult {
             success: true,
@@ -406,19 +486,97 @@ impl Orchestrator {
         }
     }
 
-    /// 执行意图（模拟）
-    async fn execute_intent(&self, intent: &IntentV2) -> AppResult<String> {
-        // TODO: 实际执行
-        Ok(format!(
-            "已执行：{:?} {:?}",
-            intent.domain, intent.action
-        ))
+    /// 执行意图
+    async fn execute_intent(&self, intent: &IntentV2, session_id: &str) -> AppResult<String> {
+        // 如果有 EffectsManager，使用它执行
+        if let Some(effects_manager) = &self.effects_manager {
+            let mut effect = self.create_effect_from_intent(intent, session_id);
+            
+            // 如果需要确认，先添加到待执行列表
+            if effect.requires_confirmation && !effect.user_confirmed {
+                effects_manager.add_pending(session_id, effect).await;
+                return Ok("需要确认后执行".to_string());
+            }
+            
+            // 直接执行
+            let result = effects_manager.apply(&mut effect).await?;
+            Ok(result.message)
+        } else {
+            // 模拟执行（向后兼容）
+            Ok(format!(
+                "已执行：{:?} {:?}",
+                intent.domain, intent.action
+            ))
+        }
+    }
+
+    /// 从意图创建 Effect
+    fn create_effect_from_intent(&self, intent: &IntentV2, session_id: &str) -> Effect {
+        let operation = match intent.action {
+            IntentAction::Create => EffectOperation::Create,
+            IntentAction::Delete => EffectOperation::Delete,
+            IntentAction::Complete => EffectOperation::Complete,
+            IntentAction::Update | IntentAction::Query | IntentAction::List | IntentAction::Snooze | IntentAction::None => EffectOperation::Update,
+        };
+
+        let resource_type = match intent.domain {
+            IntentDomain::Task => "task",
+            IntentDomain::Entry | IntentDomain::Note => "entry",
+            IntentDomain::Calendar => "calendar_event",
+            IntentDomain::Search | IntentDomain::Chat | IntentDomain::System | IntentDomain::Device | IntentDomain::Unknown => "system",
+        };
+
+        let data = serde_json::json!({
+            "slots": intent.slots,
+            "original_input": intent.original_input,
+        });
+
+        let trace_id = uuid::Uuid::new_v4().to_string();
+        let plan_id = uuid::Uuid::new_v4().to_string();
+
+        let mut effect = Effect::new(
+            &plan_id,
+            &trace_id,
+            session_id,
+            operation,
+            resource_type,
+            data,
+        );
+
+        // 高风险操作需要确认
+        let risk = ConfirmationPolicy::assess_risk(intent, &self.make_default_context());
+        if ConfirmationPolicy::requires_confirmation(risk) {
+            effect = effect.with_confirmation_required();
+        }
+
+        effect
+    }
+
+    fn make_default_context(&self) -> SessionContext {
+        SessionContext {
+            session_id: String::new(),
+            mode: SessionMode::Chat,
+            fsm_state: ConversationState::Idle,
+            has_active_flow: false,
+            list_context_type: None,
+        }
     }
 
     /// 应用待确认的 Effects
-    async fn apply_pending_effects(&self, state: &mut OrchestratorState) -> AppResult<String> {
-        if let Some(intent) = &state.current_intent {
-            self.execute_intent(intent).await
+    async fn apply_pending_effects(&self, state: &mut OrchestratorState, session_id: &str) -> AppResult<String> {
+        if let Some(effects_manager) = &self.effects_manager {
+            // 确认所有待执行的 Effects
+            effects_manager.confirm_all(session_id).await?;
+            
+            // 批量执行
+            let results = effects_manager.apply_batch(session_id).await?;
+            
+            let success_count = results.iter().filter(|r| r.success).count();
+            let messages: Vec<_> = results.iter().map(|r| r.message.clone()).collect();
+            
+            Ok(format!("已执行 {} 个操作: {}", success_count, messages.join(", ")))
+        } else if let Some(intent) = &state.current_intent {
+            self.execute_intent(intent, session_id).await
         } else {
             Ok("已确认".to_string())
         }
@@ -429,6 +587,151 @@ impl Orchestrator {
         let states = self.states.read().await;
         states.get(session_id).map(|s| s.fsm.current_state)
     }
+
+    // ========================================================================
+    // P0-2: 纯读方法（零副作用）
+    // ========================================================================
+
+    /// 仅分类意图，不执行任何副作用（纯读操作）
+    ///
+    /// 用于 FSM 的 classify_intent API，确保分类阶段不会触发任何写操作。
+    /// 返回分类结果，包括：
+    /// - 意图识别结果
+    /// - 是否需要澄清
+    /// - 澄清问题（如果需要）
+    /// - 风险评估
+    pub async fn classify_only(
+        &self,
+        session_id: &str,
+        input: &str,
+    ) -> AppResult<ClassifyOnlyResult> {
+        // 1. 检查取消命令
+        if CancelGuard::is_cancel_command(input) {
+            return Ok(ClassifyOnlyResult::Cancelled {
+                message: "用户取消".to_string(),
+            });
+        }
+
+        // 2. 执行意图分类（纯读操作）
+        let intent = self.classifier.classify(input, None).await?;
+
+        // 3. 创建临时上下文用于评估（不修改状态）
+        let temp_context = SessionContext {
+            session_id: session_id.to_string(),
+            mode: SessionMode::Chat,
+            fsm_state: ConversationState::Idle,
+            has_active_flow: false,
+            list_context_type: None,
+        };
+
+        // 4. 检查是否需要澄清
+        if intent.needs_disambiguation || intent.confidence < 0.7 {
+            let clarification = self.generate_clarification(&intent)?;
+            return Ok(ClassifyOnlyResult::NeedsClarification {
+                intent: intent.clone(),
+                clarification,
+                confidence: intent.confidence,
+            });
+        }
+
+        // 5. 评估风险（不执行）
+        let risk = ConfirmationPolicy::assess_risk(&intent, &temp_context);
+        let requires_confirmation = ConfirmationPolicy::requires_confirmation(risk);
+
+        // 6. 判断是否是对话类型
+        if intent.action == IntentAction::None || intent.domain == IntentDomain::Chat {
+            return Ok(ClassifyOnlyResult::Chat {
+                intent,
+                suggested_response: None,
+            });
+        }
+
+        // 7. 返回可执行的意图
+        Ok(ClassifyOnlyResult::Ready {
+            intent,
+            risk_level: risk,
+            requires_confirmation,
+            effect_summary: None,
+        })
+    }
+
+    /// 执行已分类的意图（仅在 classify_only 返回 Ready 后调用）
+    ///
+    /// 前置条件：
+    /// - 意图已通过 classify_only 分类
+    /// - 如果需要确认，confirmed 必须为 true
+    pub async fn execute_classified(
+        &self,
+        session_id: &str,
+        intent: &IntentV2,
+        confirmed: bool,
+    ) -> AppResult<OrchestratorResponse> {
+        // 1. 评估风险
+        let context = SessionContext {
+            session_id: session_id.to_string(),
+            mode: SessionMode::Chat,
+            fsm_state: ConversationState::Idle,
+            has_active_flow: false,
+            list_context_type: None,
+        };
+        let risk = ConfirmationPolicy::assess_risk(intent, &context);
+
+        // 2. 检查确认状态
+        if self.config.enable_risk_confirmation && ConfirmationPolicy::requires_confirmation(risk) {
+            if !confirmed {
+                let summary = self.generate_effect_summary(intent);
+                let confirmation = ConfirmationPolicy::generate_confirmation_message(intent, risk, &summary);
+                return Ok(OrchestratorResponse::ConfirmationRequired {
+                    confirmation,
+                    pending_effects: vec![summary],
+                });
+            }
+        }
+
+        // 3. 执行意图
+        let result = self.execute_intent(intent, session_id).await?;
+
+        // 4. 完成活跃的 Flow（如果有）
+        if let Some(flow_manager) = &self.flow_manager {
+            if let Ok(Some(flow)) = flow_manager.get_active_flow(session_id).await {
+                let _ = flow_manager.complete_flow(&flow.flow_id).await;
+            }
+        }
+
+        Ok(OrchestratorResponse::ExecutionResult {
+            success: true,
+            message: result,
+            effects: vec![],
+        })
+    }
+}
+
+/// classify_only 的返回类型
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClassifyOnlyResult {
+    /// 意图已就绪，可以执行
+    Ready {
+        intent: IntentV2,
+        risk_level: RiskLevel,
+        requires_confirmation: bool,
+        effect_summary: Option<String>,
+    },
+    /// 需要澄清
+    NeedsClarification {
+        intent: IntentV2,
+        clarification: ClarificationRequest,
+        confidence: f32,
+    },
+    /// 纯对话
+    Chat {
+        intent: IntentV2,
+        suggested_response: Option<String>,
+    },
+    /// 已取消
+    Cancelled {
+        message: String,
+    },
 }
 
 #[cfg(test)]

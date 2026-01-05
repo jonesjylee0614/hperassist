@@ -5,8 +5,8 @@
  * 用于高风险操作的二次确认，显示风险等级和变更摘要
  */
 import { computed } from 'vue'
-import type { ConfirmationInfo, RiskLevel } from '@/types'
-import { getRiskLevelColor, getRiskLevelLabel } from '@/types'
+import type { ConfirmationInfo, FsmRiskLevel } from '@/types'
+import { getFsmRiskLevelColor, getRiskLevelLabel } from '@/types'
 
 const props = defineProps<{
   confirmation: ConfirmationInfo
@@ -18,8 +18,8 @@ const emit = defineEmits<{
   (e: 'cancel'): void
 }>()
 
-const riskColor = computed(() => getRiskLevelColor(props.confirmation.riskLevel))
-const riskLabel = computed(() => getRiskLevelLabel(props.confirmation.riskLevel))
+const riskColor = computed(() => getFsmRiskLevelColor(props.confirmation.riskLevel as FsmRiskLevel))
+const riskLabel = computed(() => getRiskLevelLabel(props.confirmation.riskLevel as FsmRiskLevel))
 
 const riskIcon = computed(() => {
   switch (props.confirmation.riskLevel) {

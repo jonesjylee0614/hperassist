@@ -2,7 +2,7 @@
 //!
 //! 负责多轮槽位收集的逻辑
 
-use super::types::{FlowState, FlowStatus};
+use super::types::FlowState;
 use crate::conversation::types::{MissingSlot, SlotSource, SlotValue, ClarificationRequest, ClarificationOption, ClarificationTimeout};
 
 /// 槽位收集结果

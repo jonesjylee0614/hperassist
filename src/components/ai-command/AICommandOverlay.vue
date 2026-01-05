@@ -2,8 +2,14 @@
 import { ref, onMounted, nextTick, watch } from 'vue'
 import { invoke } from '@/api/bridge'
 import { useRouter } from 'vue-router'
+import { useFsm } from '@/composables/useFsm'
+import { ClarificationDialog, ConfirmationDialog } from '@/components/fsm'
+import type { ClarificationInfo, ConfirmationInfo } from '@/types'
 
 const router = useRouter()
+
+// FSM 组合函数
+const fsm = useFsm()
 
 const inputRef = ref<HTMLInputElement | null>(null)
 const inputContent = ref('')
@@ -15,6 +21,10 @@ const result = ref<{
   suggestions?: string[]
 } | null>(null)
 const showResult = ref(false)
+
+// FSM 对话框状态（从 fsm 组合函数获取）
+const pendingClarification = ref<ClarificationInfo | null>(null)
+const pendingConfirmation = ref<ConfirmationInfo | null>(null)
 
 // 监听全局聚焦事件
 onMounted(() => {
@@ -40,7 +50,13 @@ function focusInput() {
 // ESC 关闭
 function handleKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') {
-    hideWindow()
+    // 如果有对话框显示，先关闭对话框
+    if (fsm.showClarification.value || fsm.showConfirmation.value) {
+      fsm.cancelClarification()
+      fsm.cancelConfirmation()
+    } else {
+      hideWindow()
+    }
   } else if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault()
     handleSubmit()
@@ -64,39 +80,41 @@ async function handleSubmit() {
   showResult.value = false
 
   try {
-    // 解析意图
-    const intentResult = await invoke<{
-      intent: any
-      confidence: number
-      raw_input: string
-      suggested_response?: string
-    }>('parse_intent', { input: content, useLlm: true })
+    // 使用 FSM 处理用户输入
+    const fsmResult = await fsm.processInput(content)
 
-    // 执行意图
-    const execResult = await invoke<{
-      success: boolean
-      message: string
-      data?: any
-      suggestions?: string[]
-    }>('execute_intent', { intentResult })
-
-    result.value = execResult
+    // 显示结果
+    result.value = {
+      success: fsmResult.success,
+      message: fsmResult.message,
+    }
     showResult.value = true
 
-    // 处理特殊动作
-    if (execResult.data?.action) {
-      handleAction(execResult.data.action, execResult.data)
+    // 更新 FSM 对话框状态
+    if (fsmResult.needsClarification) {
+      pendingClarification.value = fsm.pendingClarification.value
+    }
+    if (fsmResult.needsConfirmation) {
+      pendingConfirmation.value = fsm.pendingConfirmation.value
     }
 
-    // 如果成功，清空输入
-    if (execResult.success && !execResult.data?.action) {
+    // 处理特殊动作
+    if (fsmResult.result?.result?.data) {
+      const data = fsmResult.result.result.data as { action?: string; target?: string }
+      if (data.action) {
+        handleAction(data.action, data)
+      }
+    }
+
+    // 如果成功且不需要更多交互，清空输入
+    if (fsmResult.success && !fsmResult.needsClarification && !fsmResult.needsConfirmation) {
       setTimeout(() => {
         inputContent.value = ''
         showResult.value = false
       }, 1500)
     }
   } catch (e) {
-    console.error('Intent processing failed:', e)
+    console.error('FSM processing failed:', e)
     result.value = {
       success: false,
       message: `处理失败: ${e}`,
@@ -105,6 +123,127 @@ async function handleSubmit() {
   } finally {
     isProcessing.value = false
   }
+}
+
+// 处理澄清对话框提交
+async function handleClarificationSubmit(response: { selectedOption?: number; text?: string }) {
+  isProcessing.value = true
+  
+  try {
+    const clarificationId = `clarify_${Date.now()}`
+    const text = response.text || (
+      response.selectedOption !== undefined && fsm.pendingClarification.value
+        ? fsm.pendingClarification.value.options[response.selectedOption]
+        : ''
+    )
+    
+    const clarifyResult = await fsm.submitClarification(
+      clarificationId,
+      text,
+      response.selectedOption
+    )
+
+    if (clarifyResult.success) {
+      result.value = {
+        success: true,
+        message: clarifyResult.resolvedIntent
+          ? `已理解为: ${clarifyResult.resolvedIntent.domain} - ${clarifyResult.resolvedIntent.action}`
+          : '已更新',
+      }
+      showResult.value = true
+      
+      // 如果已解析意图，自动执行
+      if (clarifyResult.resolvedIntent) {
+        const execResult = await fsm.executeIntent(clarifyResult.resolvedIntent)
+        if (execResult.success && execResult.result) {
+          result.value = {
+            success: true,
+            message: execResult.result.message,
+          }
+        }
+        
+        // 清空输入
+        setTimeout(() => {
+          inputContent.value = ''
+          showResult.value = false
+        }, 1500)
+      }
+    } else {
+      result.value = {
+        success: false,
+        message: clarifyResult.error || '澄清失败',
+      }
+      showResult.value = true
+    }
+  } catch (e) {
+    result.value = {
+      success: false,
+      message: `澄清失败: ${e}`,
+    }
+    showResult.value = true
+  } finally {
+    isProcessing.value = false
+    pendingClarification.value = null
+  }
+}
+
+// 处理确认对话框
+async function handleConfirmation() {
+  isProcessing.value = true
+  
+  try {
+    const execResult = await fsm.confirmExecution()
+    
+    if (execResult?.success) {
+      result.value = {
+        success: true,
+        message: execResult.result?.message || '操作已执行',
+      }
+    } else {
+      result.value = {
+        success: false,
+        message: execResult?.error || '执行失败',
+      }
+    }
+    showResult.value = true
+    
+    // 清空输入
+    setTimeout(() => {
+      inputContent.value = ''
+      showResult.value = false
+    }, 1500)
+  } catch (e) {
+    result.value = {
+      success: false,
+      message: `执行失败: ${e}`,
+    }
+    showResult.value = true
+  } finally {
+    isProcessing.value = false
+    pendingConfirmation.value = null
+  }
+}
+
+// 取消确认
+function handleCancelConfirmation() {
+  fsm.cancelConfirmation()
+  pendingConfirmation.value = null
+  result.value = {
+    success: true,
+    message: '已取消',
+  }
+  showResult.value = true
+}
+
+// 取消澄清
+function handleCancelClarification() {
+  fsm.cancelClarification()
+  pendingClarification.value = null
+  result.value = {
+    success: true,
+    message: '已取消',
+  }
+  showResult.value = true
 }
 
 function handleAction(action: string, data: any) {
@@ -175,6 +314,9 @@ watch(inputContent, () => {
         <!-- 状态指示 / 提交按钮（不可拖动） -->
         <div class="flex-shrink-0 flex items-center gap-2 no-drag">
           <span v-if="isProcessing" class="text-xs text-dark-500">处理中...</span>
+          <span v-else-if="fsm.activeFlow.value" class="text-xs text-brand-400">
+            Flow: {{ fsm.activeFlow.value.currentStep }}/{{ fsm.activeFlow.value.totalSteps }}
+          </span>
           <kbd v-else class="px-2 py-1 text-xs bg-dark-700/50 rounded text-dark-400">
             Enter
           </kbd>
@@ -229,6 +371,24 @@ watch(inputContent, () => {
       <span>/命令</span>
       <span>帮助</span>
     </div>
+    
+    <!-- FSM 澄清对话框 -->
+    <ClarificationDialog
+      v-if="fsm.pendingClarification.value"
+      :clarification="fsm.pendingClarification.value"
+      :visible="fsm.showClarification.value"
+      @submit="handleClarificationSubmit"
+      @cancel="handleCancelClarification"
+    />
+    
+    <!-- FSM 确认对话框 -->
+    <ConfirmationDialog
+      v-if="fsm.pendingConfirmation.value"
+      :confirmation="fsm.pendingConfirmation.value"
+      :visible="fsm.showConfirmation.value"
+      @confirm="handleConfirmation"
+      @cancel="handleCancelConfirmation"
+    />
   </div>
 </template>
 
@@ -275,4 +435,3 @@ watch(inputContent, () => {
   transform: translateY(-10px);
 }
 </style>
-

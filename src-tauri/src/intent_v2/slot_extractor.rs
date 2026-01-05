@@ -144,7 +144,7 @@ impl SlotExtractor {
     }
 
     /// 提取主要内容（标题/内容/查询）
-    fn extract_main_content(&self, input: &str, schema: &SlotSchema) -> Option<serde_json::Value> {
+    fn extract_main_content(&self, input: &str, _schema: &SlotSchema) -> Option<serde_json::Value> {
         // 移除命令前缀
         let prefixes = [
             "创建任务", "添加任务", "新建任务",
@@ -194,7 +194,7 @@ impl SlotExtractor {
             (r"马上", "now"),
         ];
 
-        for (pattern, label) in time_patterns {
+        for (pattern, _label) in time_patterns {
             if let Ok(regex) = regex::Regex::new(pattern) {
                 if let Some(captures) = regex.captures(input) {
                     // 简化处理，返回原始匹配文本

@@ -9,6 +9,7 @@ pub fn run(conn: &Connection) -> AppResult<()> {
         ("001_initial", include_str!("migrations/001_initial.sql")),
         ("002_skills_table", include_str!("migrations/002_skills_table.sql")),
         ("003_sessions_table", include_str!("migrations/003_sessions_table.sql")),
+        ("004_flows_table", include_str!("migrations/004_flows_table.sql")),
     ];
 
     for (name, sql) in migrations {

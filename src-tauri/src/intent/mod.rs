@@ -1,12 +1,15 @@
-//! 意图识别模块
+//! 意图识别模块（部分废弃）
 //! 
-//! 负责解析用户自然语言输入，识别意图并路由到对应的处理器
+//! ⚠️ IntentParser 已废弃，请使用 SkillRouter
+//! 
+//! - ✅ IntentRouter: 仍在使用（执行读操作）
+//! - ✅ types: 仍在使用（Intent, ExecutionResult 等类型定义）
+//! - ❌ IntentParser: 已废弃，使用 SkillRouter 替代
 
-mod parser;
 mod router;
 mod types;
 
-pub use parser::IntentParser;
+// IntentParser 已移除，使用 SkillRouter 替代
 pub use router::IntentRouter;
 pub use types::*;
 

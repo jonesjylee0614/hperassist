@@ -9,11 +9,14 @@ use std::collections::HashMap;
 use super::types::*;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
+use crate::workspace::WorkspaceState;
 
 /// Effects 管理器
 pub struct EffectsManager {
     /// 数据库引用
     db: Option<Arc<Database>>,
+    /// Workspace 状态（用于执行实际数据操作）
+    workspace: Option<Arc<WorkspaceState>>,
     /// 待执行的 Effects（按 session_id 分组）
     pending: RwLock<HashMap<String, Vec<Effect>>>,
     /// 已执行的 Effects（用于回滚）
@@ -27,6 +30,7 @@ impl EffectsManager {
     pub fn new() -> Self {
         Self {
             db: None,
+            workspace: None,
             pending: RwLock::new(HashMap::new()),
             executed: RwLock::new(HashMap::new()),
             audit_log: RwLock::new(Vec::new()),
@@ -35,12 +39,26 @@ impl EffectsManager {
 
     /// 使用数据库创建 Effects 管理器
     pub fn with_db(db: Arc<Database>) -> Self {
+        let workspace = Arc::new(WorkspaceState::new(db.clone()));
         Self {
             db: Some(db),
+            workspace: Some(workspace),
             pending: RwLock::new(HashMap::new()),
             executed: RwLock::new(HashMap::new()),
             audit_log: RwLock::new(Vec::new()),
         }
+    }
+
+    /// 设置 WorkspaceState
+    pub fn with_workspace(mut self, workspace: Arc<WorkspaceState>) -> Self {
+        self.workspace = Some(workspace);
+        self
+    }
+
+    /// 设置数据库（用于审计日志持久化）
+    pub fn with_database(mut self, db: Arc<Database>) -> Self {
+        self.db = Some(db);
+        self
     }
 
     /// 添加待执行的 Effect
@@ -114,7 +132,7 @@ impl EffectsManager {
 
         // 4. 更新状态
         match &result {
-            Ok(r) => {
+            Ok(_r) => {
                 effect.mark_completed();
                 // 移动到已执行列表
                 self.move_to_executed(&effect.session_id, effect.clone()).await;
@@ -223,10 +241,14 @@ impl EffectsManager {
     // ========================================================================
 
     /// 执行具体操作
-    async fn execute_operation(&self, effect: &Effect) -> AppResult<EffectResult> {
-        // TODO: 根据 resource_type 分发到具体的执行器
-        // 这里是模拟实现
+    async fn execute_operation(&self, effect: &mut Effect) -> AppResult<EffectResult> {
+        // 如果有 WorkspaceState，使用它执行实际操作
+        if let Some(workspace) = &self.workspace {
+            return workspace.apply_effect(effect).await;
+        }
 
+        // 降级模式：模拟执行
+        tracing::warn!("EffectsManager: No workspace configured, using mock execution");
         match effect.operation {
             EffectOperation::Create => {
                 let created_id = uuid::Uuid::new_v4().to_string();
@@ -282,9 +304,17 @@ impl EffectsManager {
 
     /// 快照资源（用于回滚）
     async fn snapshot_resource(&self, effect: &Effect) -> AppResult<Option<serde_json::Value>> {
-        // TODO: 根据 resource_type 获取当前数据
-        // 这里是模拟实现
+        // 如果有 WorkspaceState，使用它获取快照
+        if let Some(workspace) = &self.workspace {
+            if let Some(resource_id) = &effect.resource_id {
+                let snapshot = workspace.snapshot(&effect.resource_type, resource_id).await?;
+                return Ok(Some(snapshot));
+            }
+            return Ok(None);
+        }
         
+        // 降级模式：模拟快照
+        tracing::warn!("EffectsManager: No workspace configured, using mock snapshot");
         if let Some(resource_id) = &effect.resource_id {
             Ok(Some(serde_json::json!({
                 "id": resource_id,
@@ -298,9 +328,16 @@ impl EffectsManager {
 
     /// 恢复资源（执行回滚）
     async fn restore_resource(&self, effect: &Effect, rollback_data: &serde_json::Value) -> AppResult<()> {
-        // TODO: 根据 resource_type 恢复数据
-        // 这里是模拟实现
+        // 如果有 WorkspaceState，使用它恢复数据
+        if let Some(workspace) = &self.workspace {
+            if let Some(resource_id) = &effect.resource_id {
+                return workspace.restore(&effect.resource_type, resource_id, rollback_data).await;
+            }
+            return Ok(());
+        }
         
+        // 降级模式：模拟恢复
+        tracing::warn!("EffectsManager: No workspace configured, using mock restore");
         tracing::info!(
             "Restoring {} {} with data: {:?}",
             effect.resource_type,

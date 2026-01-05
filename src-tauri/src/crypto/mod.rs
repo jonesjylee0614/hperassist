@@ -6,6 +6,10 @@
 //! - Entry 级密钥派生（HKDF）
 //! - Entry 内容加密
 //! - 端到端加密
+//!
+//! 注意：部分功能尚未完全集成
+
+#![allow(dead_code)]
 
 pub mod master_key;
 pub mod dek;

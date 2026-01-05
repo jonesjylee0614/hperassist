@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::http_api::ApiState;
-use crate::conversation::{IntentV2, OrchestratorResponse, ConversationState};
+// OrchestratorResponse not needed after P0-2 refactor - classify_intent now uses ClassifyOnlyResult
 
 // ============================================================================
 // 请求/响应类型
@@ -211,51 +211,88 @@ pub struct TraceSummaryInfo {
 // 路由处理器
 // ============================================================================
 
-/// 意图分类
+/// 意图分类（P0-2 修复：纯读操作，零副作用）
+///
+/// 此 API 仅分类意图，不触发任何写操作。
+/// 如需执行，请使用 execute_intent API。
 pub async fn classify_intent(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<ClassifyIntentRequest>,
 ) -> impl IntoResponse {
-    // 使用 Orchestrator 处理输入
-    match state.orchestrator.process(&req.session_id, &req.input).await {
-        Ok(response) => {
-            // 根据 OrchestratorResponse 类型返回相应结果
-            match response {
-                OrchestratorResponse::Clarification { request } => {
+    use crate::conversation::ClassifyOnlyResult;
+
+    let trace_id = uuid::Uuid::new_v4().to_string();
+
+    // P0-2: 使用 classify_only 替代 process，确保纯读操作
+    match state.orchestrator.classify_only(&req.session_id, &req.input).await {
+        Ok(result) => {
+            match result {
+                ClassifyOnlyResult::Ready { intent, risk_level: _, requires_confirmation, effect_summary } => {
+                    // 意图已就绪，可以执行
+                    let domain = format!("{:?}", intent.domain).to_lowercase();
+                    let action = format!("{:?}", intent.action).to_lowercase();
+                    let slots: std::collections::HashMap<String, serde_json::Value> = intent.slots
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.value.clone()))
+                        .collect();
+
                     (StatusCode::OK, Json(ClassifyIntentResponse {
                         success: true,
-                        result: None,
-                        needs_disambiguation: true,
-                        clarification: Some(ClarificationInfo {
-                            question: request.question,
-                            options: request.options.iter().map(|o| o.label.clone()).collect(),
-                            default_option: request.options.iter().position(|o| o.is_default),
-                            clarification_type: "intent".to_string(),
-                        }),
-                        trace_id: Some(uuid::Uuid::new_v4().to_string()),
-                        error: None,
-                    }))
-                }
-                OrchestratorResponse::ExecutionResult { success, message, effects } => {
-                    (StatusCode::OK, Json(ClassifyIntentResponse {
-                        success,
                         result: Some(ClassifyResult {
-                            domain: "task".to_string(),
-                            action: "execute".to_string(),
-                            object: None,
-                            slots: std::collections::HashMap::new(),
-                            confidence: 0.95,
+                            domain,
+                            action,
+                            object: intent.object.clone(),
+                            slots,
+                            confidence: intent.confidence,
                             needs_disambiguation: false,
                             disambiguation_reasons: vec![],
-                            raw_llm_response: Some(message),
+                            raw_llm_response: intent.reasoning.clone(),
                         }),
-                        needs_disambiguation: false,
-                        clarification: None,
-                        trace_id: Some(uuid::Uuid::new_v4().to_string()),
+                        needs_disambiguation: requires_confirmation,
+                        clarification: if requires_confirmation {
+                            Some(ClarificationInfo {
+                                question: format!("即将执行操作，{}确认吗？", effect_summary.unwrap_or_default()),
+                                options: vec!["确认".to_string(), "取消".to_string()],
+                                default_option: Some(0),
+                                clarification_type: "confirmation".to_string(),
+                            })
+                        } else {
+                            None
+                        },
+                        trace_id: Some(trace_id),
                         error: None,
                     }))
                 }
-                OrchestratorResponse::Chat { message } => {
+                ClassifyOnlyResult::NeedsClarification { intent, clarification, confidence } => {
+                    // 需要澄清
+                    let domain = format!("{:?}", intent.domain).to_lowercase();
+                    let action = format!("{:?}", intent.action).to_lowercase();
+
+                    (StatusCode::OK, Json(ClassifyIntentResponse {
+                        success: true,
+                        result: Some(ClassifyResult {
+                            domain,
+                            action,
+                            object: intent.object.clone(),
+                            slots: intent.slots.iter().map(|(k, v)| (k.clone(), v.value.clone())).collect(),
+                            confidence,
+                            needs_disambiguation: true,
+                            disambiguation_reasons: intent.disambiguation_reasons.clone(),
+                            raw_llm_response: intent.reasoning.clone(),
+                        }),
+                        needs_disambiguation: true,
+                        clarification: Some(ClarificationInfo {
+                            question: clarification.question,
+                            options: clarification.options.iter().map(|o| o.label.clone()).collect(),
+                            default_option: clarification.options.iter().position(|o| o.is_default),
+                            clarification_type: "intent".to_string(),
+                        }),
+                        trace_id: Some(trace_id),
+                        error: None,
+                    }))
+                }
+                ClassifyOnlyResult::Chat { intent, suggested_response } => {
+                    // 纯对话
                     (StatusCode::OK, Json(ClassifyIntentResponse {
                         success: true,
                         result: Some(ClassifyResult {
@@ -263,33 +300,19 @@ pub async fn classify_intent(
                             action: "respond".to_string(),
                             object: None,
                             slots: std::collections::HashMap::new(),
-                            confidence: 0.9,
+                            confidence: intent.confidence,
                             needs_disambiguation: false,
                             disambiguation_reasons: vec![],
-                            raw_llm_response: Some(message),
+                            raw_llm_response: suggested_response.or(intent.reasoning),
                         }),
                         needs_disambiguation: false,
                         clarification: None,
-                        trace_id: Some(uuid::Uuid::new_v4().to_string()),
+                        trace_id: Some(trace_id),
                         error: None,
                     }))
                 }
-                OrchestratorResponse::ConfirmationRequired { confirmation, pending_effects } => {
-                    (StatusCode::OK, Json(ClassifyIntentResponse {
-                        success: true,
-                        result: None,
-                        needs_disambiguation: true,
-                        clarification: Some(ClarificationInfo {
-                            question: "需要确认执行".to_string(),
-                            options: vec!["确认".to_string(), "取消".to_string()],
-                            default_option: Some(0),
-                            clarification_type: "confirmation".to_string(),
-                        }),
-                        trace_id: Some(uuid::Uuid::new_v4().to_string()),
-                        error: None,
-                    }))
-                }
-                OrchestratorResponse::Cancelled { message } => {
+                ClassifyOnlyResult::Cancelled { message } => {
+                    // 已取消
                     (StatusCode::OK, Json(ClassifyIntentResponse {
                         success: true,
                         result: Some(ClassifyResult {
@@ -304,18 +327,8 @@ pub async fn classify_intent(
                         }),
                         needs_disambiguation: false,
                         clarification: None,
-                        trace_id: Some(uuid::Uuid::new_v4().to_string()),
+                        trace_id: Some(trace_id),
                         error: None,
-                    }))
-                }
-                OrchestratorResponse::PlanError { errors } => {
-                    (StatusCode::OK, Json(ClassifyIntentResponse {
-                        success: false,
-                        result: None,
-                        needs_disambiguation: false,
-                        clarification: None,
-                        trace_id: Some(uuid::Uuid::new_v4().to_string()),
-                        error: Some(errors.join("; ")),
                     }))
                 }
             }
@@ -326,7 +339,7 @@ pub async fn classify_intent(
                 result: None,
                 needs_disambiguation: false,
                 clarification: None,
-                trace_id: None,
+                trace_id: Some(trace_id),
                 error: Some(e.to_string()),
             }))
         }
@@ -338,25 +351,76 @@ pub async fn execute_intent(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<ExecuteIntentRequest>,
 ) -> impl IntoResponse {
-    // TODO: 完整实现
-    // 1. 检查风险级别，必要时要求确认
-    // 2. 生成执行计划
-    // 3. 通过 Effects 层执行
-    // 4. 记录 Trace
+    use crate::effects::{Effect, EffectOperation};
     
-    let response = ExecuteIntentResponse {
-        success: true,
-        requires_confirmation: false,
-        confirmation: None,
-        result: Some(ExecutionResultInfo {
-            effect_ids: vec![uuid::Uuid::new_v4().to_string()],
-            message: "操作已执行".to_string(),
-            data: None,
-        }),
-        error: None,
+    let trace_id = uuid::Uuid::new_v4().to_string();
+    let plan_id = uuid::Uuid::new_v4().to_string();
+    
+    // 1. 将 IntentPayload 转换为 EffectOperation
+    let operation = match req.intent.action.as_str() {
+        "create" => EffectOperation::Create,
+        "update" => EffectOperation::Update,
+        "delete" => EffectOperation::Delete,
+        "complete" => EffectOperation::Complete,
+        _ => EffectOperation::Update,
     };
-
-    (StatusCode::OK, Json(response))
+    
+    // 2. 创建 Effect
+    let mut effect = Effect::new(
+        &plan_id,
+        &trace_id,
+        &req.session_id,
+        operation,
+        &req.intent.domain,
+        serde_json::to_value(&req.intent.slots).unwrap_or_default(),
+    );
+    
+    // 3. 检查是否需要确认
+    let needs_confirmation = !req.confirmed && matches!(operation, EffectOperation::Delete);
+    
+    if needs_confirmation {
+        // 添加到待确认列表
+        effect = effect.with_confirmation_required();
+        state.effects_manager.add_pending(&req.session_id, effect).await;
+        
+        return (StatusCode::OK, Json(ExecuteIntentResponse {
+            success: true,
+            requires_confirmation: true,
+            confirmation: Some(ConfirmationInfo {
+                risk_level: "high".to_string(),
+                message: format!("即将{}{}，确认吗？", req.intent.action, req.intent.domain),
+                changes_summary: vec![format!("{} {}", req.intent.action, req.intent.domain)],
+            }),
+            result: None,
+            error: None,
+        }));
+    }
+    
+    // 4. 直接执行
+    match state.effects_manager.apply(&mut effect).await {
+        Ok(result) => {
+            (StatusCode::OK, Json(ExecuteIntentResponse {
+                success: true,
+                requires_confirmation: false,
+                confirmation: None,
+                result: Some(ExecutionResultInfo {
+                    effect_ids: vec![result.effect_id],
+                    message: result.message,
+                    data: result.data,
+                }),
+                error: None,
+            }))
+        }
+        Err(e) => {
+            (StatusCode::OK, Json(ExecuteIntentResponse {
+                success: false,
+                requires_confirmation: false,
+                confirmation: None,
+                result: None,
+                error: Some(e.to_string()),
+            }))
+        }
+    }
 }
 
 /// 处理澄清回复
@@ -364,27 +428,93 @@ pub async fn handle_clarification(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<ClarifyRequest>,
 ) -> impl IntoResponse {
-    // TODO: 完整实现
-    // 1. 解析用户的澄清回复
-    // 2. 更新 FlowState 槽位
-    // 3. 检查是否需要更多信息
-    // 4. 返回解析后的意图或下一个澄清问题
+    use crate::conversation::types::{SlotValue, SlotSource};
+    use crate::disambiguator::ResponseParser;
     
-    let response = ClarifyResponse {
+    // 1. 解析用户的澄清回复
+    let parsed = ResponseParser::parse(&req.response, req.selected_option);
+    
+    // 2. 获取当前活跃的 Flow
+    let active_flow = match state.flow_manager.get_active_flow(&req.session_id).await {
+        Ok(Some(flow)) => flow,
+        Ok(None) => {
+            return (StatusCode::OK, Json(ClarifyResponse {
+                success: false,
+                resolved_intent: None,
+                needs_more_info: false,
+                next_clarification: None,
+                error: Some("没有活跃的对话流程".to_string()),
+            }));
+        }
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(ClarifyResponse {
+                success: false,
+                resolved_intent: None,
+                needs_more_info: false,
+                next_clarification: None,
+                error: Some(e.to_string()),
+            }));
+        }
+    };
+    
+    // 3. 更新 Flow 槽位
+    for (slot_name, value) in parsed.extracted_slots {
+        let slot_value = SlotValue {
+            value: serde_json::Value::String(value),
+            confidence: parsed.confidence,
+            source: SlotSource::Clarified,
+        };
+        
+        if let Err(e) = state.flow_manager.add_slot(&active_flow.flow_id, &slot_name, slot_value).await {
+            tracing::warn!("Failed to add slot {}: {}", slot_name, e);
+        }
+    }
+    
+    // 4. 检查是否还需要更多信息
+    let updated_flow = state.flow_manager.get_flow(&active_flow.flow_id).await
+        .unwrap_or(active_flow);
+    
+    let missing_slots: Vec<_> = updated_flow.pending_slots.iter()
+        .map(|s| s.name.clone())
+        .collect();
+    
+    if !missing_slots.is_empty() {
+        // 还需要更多信息
+        return (StatusCode::OK, Json(ClarifyResponse {
+            success: true,
+            resolved_intent: None,
+            needs_more_info: true,
+            next_clarification: Some(ClarificationInfo {
+                question: format!("请提供以下信息：{}", missing_slots.join("、")),
+                options: vec![],
+                default_option: None,
+                clarification_type: "slot".to_string(),
+            }),
+            error: None,
+        }));
+    }
+    
+    // 5. 所有槽位已收集完成，返回解析后的意图
+    let resolved_intent = IntentPayload {
+        domain: format!("{:?}", updated_flow.flow_type).to_lowercase(),
+        action: "create".to_string(),
+        object: None,
+        slots: updated_flow.collected_slots.iter()
+            .map(|(k, v)| (k.clone(), v.value.clone()))
+            .collect(),
+        confidence: 0.95,
+    };
+    
+    // 完成 Flow
+    let _ = state.flow_manager.complete_flow(&updated_flow.flow_id).await;
+    
+    (StatusCode::OK, Json(ClarifyResponse {
         success: true,
-        resolved_intent: Some(IntentPayload {
-            domain: "task".to_string(),
-            action: "create".to_string(),
-            object: Some("task_item".to_string()),
-            slots: std::collections::HashMap::new(),
-            confidence: 0.95,
-        }),
+        resolved_intent: Some(resolved_intent),
         needs_more_info: false,
         next_clarification: None,
         error: None,
-    };
-
-    (StatusCode::OK, Json(response))
+    }))
 }
 
 /// 管理 Flow 状态
@@ -392,20 +522,185 @@ pub async fn manage_flow(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<FlowStateRequest>,
 ) -> impl IntoResponse {
-    // TODO: 完整实现
-    // 根据 action 类型处理：
-    // - GetCurrent: 返回当前 Flow 状态
-    // - Cancel: 取消当前 Flow
-    // - StepBack: 回退一步
-    // - SubmitSlot: 提交槽位值
+    use crate::conversation::types::{SlotValue, SlotSource};
     
-    let response = FlowStateResponse {
-        success: true,
-        flow: None,
-        error: None,
-    };
-
-    (StatusCode::OK, Json(response))
+    match req.action {
+        FlowAction::GetCurrent => {
+            // 获取当前活跃的 Flow
+            match state.flow_manager.get_active_flow(&req.session_id).await {
+                Ok(Some(flow)) => {
+                    (StatusCode::OK, Json(FlowStateResponse {
+                        success: true,
+                        flow: Some(FlowInfo {
+                            flow_id: flow.flow_id,
+                            flow_type: format!("{:?}", flow.flow_type),
+                            current_step: flow.current_step as usize,
+                            total_steps: flow.pending_slots.len() + flow.collected_slots.len(),
+                            collected_slots: flow.collected_slots.iter()
+                                .map(|(k, v)| (k.clone(), v.value.clone()))
+                                .collect(),
+                            missing_slots: flow.pending_slots.iter()
+                                .map(|s| s.name.clone())
+                                .collect(),
+                            expires_at: Some(flow.expires_at),
+                        }),
+                        error: None,
+                    }))
+                }
+                Ok(None) => {
+                    (StatusCode::OK, Json(FlowStateResponse {
+                        success: true,
+                        flow: None,
+                        error: None,
+                    }))
+                }
+                Err(e) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(FlowStateResponse {
+                        success: false,
+                        flow: None,
+                        error: Some(e.to_string()),
+                    }))
+                }
+            }
+        }
+        FlowAction::Cancel => {
+            // 取消当前 Flow
+            match state.flow_manager.get_active_flow(&req.session_id).await {
+                Ok(Some(flow)) => {
+                    if let Err(e) = state.flow_manager.cancel_flow(&flow.flow_id).await {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(FlowStateResponse {
+                            success: false,
+                            flow: None,
+                            error: Some(e.to_string()),
+                        }));
+                    }
+                    (StatusCode::OK, Json(FlowStateResponse {
+                        success: true,
+                        flow: None,
+                        error: None,
+                    }))
+                }
+                Ok(None) => {
+                    (StatusCode::OK, Json(FlowStateResponse {
+                        success: false,
+                        flow: None,
+                        error: Some("没有活跃的 Flow".to_string()),
+                    }))
+                }
+                Err(e) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(FlowStateResponse {
+                        success: false,
+                        flow: None,
+                        error: Some(e.to_string()),
+                    }))
+                }
+            }
+        }
+        FlowAction::StepBack => {
+            // 回退一步
+            match state.flow_manager.get_active_flow(&req.session_id).await {
+                Ok(Some(flow)) => {
+                    match state.flow_manager.step_back(&flow.flow_id).await {
+                        Ok(updated_flow) => {
+                            (StatusCode::OK, Json(FlowStateResponse {
+                                success: true,
+                                flow: Some(FlowInfo {
+                                    flow_id: updated_flow.flow_id,
+                                    flow_type: format!("{:?}", updated_flow.flow_type),
+                                    current_step: updated_flow.current_step as usize,
+                                    total_steps: updated_flow.pending_slots.len() + updated_flow.collected_slots.len(),
+                                    collected_slots: updated_flow.collected_slots.iter()
+                                        .map(|(k, v)| (k.clone(), v.value.clone()))
+                                        .collect(),
+                                    missing_slots: updated_flow.pending_slots.iter()
+                                        .map(|s| s.name.clone())
+                                        .collect(),
+                                    expires_at: Some(updated_flow.expires_at),
+                                }),
+                                error: None,
+                            }))
+                        }
+                        Err(e) => {
+                            (StatusCode::OK, Json(FlowStateResponse {
+                                success: false,
+                                flow: None,
+                                error: Some(e.to_string()),
+                            }))
+                        }
+                    }
+                }
+                Ok(None) => {
+                    (StatusCode::OK, Json(FlowStateResponse {
+                        success: false,
+                        flow: None,
+                        error: Some("没有活跃的 Flow".to_string()),
+                    }))
+                }
+                Err(e) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(FlowStateResponse {
+                        success: false,
+                        flow: None,
+                        error: Some(e.to_string()),
+                    }))
+                }
+            }
+        }
+        FlowAction::SubmitSlot { slot_name, value } => {
+            // 提交槽位值
+            match state.flow_manager.get_active_flow(&req.session_id).await {
+                Ok(Some(flow)) => {
+                    let slot_value = SlotValue {
+                        value,
+                        confidence: 1.0,
+                        source: SlotSource::UserInput,
+                    };
+                    
+                    match state.flow_manager.add_slot(&flow.flow_id, &slot_name, slot_value).await {
+                        Ok(updated_flow) => {
+                            (StatusCode::OK, Json(FlowStateResponse {
+                                success: true,
+                                flow: Some(FlowInfo {
+                                    flow_id: updated_flow.flow_id,
+                                    flow_type: format!("{:?}", updated_flow.flow_type),
+                                    current_step: updated_flow.current_step as usize,
+                                    total_steps: updated_flow.pending_slots.len() + updated_flow.collected_slots.len(),
+                                    collected_slots: updated_flow.collected_slots.iter()
+                                        .map(|(k, v)| (k.clone(), v.value.clone()))
+                                        .collect(),
+                                    missing_slots: updated_flow.pending_slots.iter()
+                                        .map(|s| s.name.clone())
+                                        .collect(),
+                                    expires_at: Some(updated_flow.expires_at),
+                                }),
+                                error: None,
+                            }))
+                        }
+                        Err(e) => {
+                            (StatusCode::OK, Json(FlowStateResponse {
+                                success: false,
+                                flow: None,
+                                error: Some(e.to_string()),
+                            }))
+                        }
+                    }
+                }
+                Ok(None) => {
+                    (StatusCode::OK, Json(FlowStateResponse {
+                        success: false,
+                        flow: None,
+                        error: Some("没有活跃的 Flow".to_string()),
+                    }))
+                }
+                Err(e) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(FlowStateResponse {
+                        success: false,
+                        flow: None,
+                        error: Some(e.to_string()),
+                    }))
+                }
+            }
+        }
+    }
 }
 
 /// 查询 Trace
@@ -413,19 +708,62 @@ pub async fn query_traces(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<TraceQueryRequest>,
 ) -> impl IntoResponse {
-    // TODO: 完整实现
-    // 1. 根据查询条件检索 Traces
-    // 2. 如果指定了 trace_id，返回详情
-    // 3. 否则返回摘要列表
+    use crate::trace::TraceQuery;
     
-    let response = TraceResponse {
+    // 1. 如果指定了 trace_id，返回详情
+    if let Some(trace_id) = req.trace_id {
+        match state.trace_logger.get_trace(&trace_id).await {
+            Some(ctx) => {
+                return (StatusCode::OK, Json(TraceResponse {
+                    success: true,
+                    traces: vec![TraceSummaryInfo {
+                        trace_id: ctx.trace_id.clone(),
+                        session_id: ctx.session_id.clone(),
+                        start_time: ctx.start_time,
+                        end_time: ctx.end_time,
+                        duration_ms: ctx.duration_ms(),
+                        event_count: ctx.events.len(),
+                    }],
+                    detail: Some(ctx.to_log_json()),
+                    error: None,
+                }));
+            }
+            None => {
+                return (StatusCode::NOT_FOUND, Json(TraceResponse {
+                    success: false,
+                    traces: vec![],
+                    detail: None,
+                    error: Some(format!("Trace not found: {}", trace_id)),
+                }));
+            }
+        }
+    }
+    
+    // 2. 根据查询条件检索 Traces
+    let query = TraceQuery {
+        session_id: req.session_id,
+        start_time: req.start_time,
+        end_time: req.end_time,
+        limit: req.limit,
+    };
+    
+    let traces = state.trace_logger.query_traces(&query).await;
+    
+    let trace_summaries: Vec<TraceSummaryInfo> = traces.iter().map(|t| TraceSummaryInfo {
+        trace_id: t.trace_id.clone(),
+        session_id: t.session_id.clone(),
+        start_time: t.start_time,
+        end_time: t.end_time,
+        duration_ms: t.duration_ms,
+        event_count: t.event_count,
+    }).collect();
+    
+    (StatusCode::OK, Json(TraceResponse {
         success: true,
-        traces: vec![],
+        traces: trace_summaries,
         detail: None,
         error: None,
-    };
-
-    (StatusCode::OK, Json(response))
+    }))
 }
 
 /// FSM 状态查询

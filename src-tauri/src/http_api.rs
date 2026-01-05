@@ -31,7 +31,7 @@ use crate::db::models::task::*;
 use crate::db::repository::{EntryRepository, TaskRepository};
 use crate::llm::cloud::bailian::{BailianClient, BailianModel, Message as BailianMessage, get_api_key_from_env};
 use crate::job::{JobManager, Job, JobStatus, SubmitJobRequest, SubmitJobResponse};
-use crate::intent::{IntentParser, IntentRouter, IntentResult, ExecutionResult};
+use crate::intent::{IntentRouter, ExecutionResult};
 use crate::llm::router::{ModelRouter, ModelTierInfo, ComplexityAssessment};
 use crate::config::{ModelTier, ModelTierConfig};
 use crate::commands::agent::AgentToolInfo;
@@ -41,6 +41,10 @@ use crate::session::{SessionManager, ListContext, ListItem, ListMeta, Contextual
 use crate::skill::types::FormAction;
 use crate::api::fsm_routes::fsm_routes;
 use crate::conversation::Orchestrator;
+use crate::effects::EffectsManager;
+use crate::flow::FlowManager;
+use crate::workspace::WorkspaceState;
+use crate::trace::TraceLogger;
 use tokio::sync::RwLock;
 
 /// HTTP API 应用状态
@@ -51,6 +55,18 @@ pub struct ApiState {
     pub skill_router: Arc<SkillRouter>,
     pub session_manager: Arc<SessionManager>,
     pub orchestrator: Arc<Orchestrator>,
+    /// Effects 管理器 - 副作用执行和回滚
+    pub effects_manager: Arc<EffectsManager>,
+    /// Flow 管理器 - 对话流程状态管理
+    pub flow_manager: Arc<FlowManager>,
+    /// Workspace 状态 - 统一数据访问层
+    pub workspace_state: Arc<WorkspaceState>,
+    /// Trace 日志记录器 - 可观测性追踪
+    pub trace_logger: Arc<TraceLogger>,
+    /// P2-2: TaskService - 任务统一抽象层
+    pub task_service: Arc<crate::services::TaskService>,
+    /// P2-2: SkillExecutor - 集成 EffectsManager 的执行器
+    pub skill_executor: Arc<RwLock<crate::skill::executor::SkillExecutor>>,
 }
 
 /// 创建 HTTP API 路由
@@ -60,8 +76,31 @@ pub fn create_router(db: Arc<Database>, job_manager: Arc<JobManager>) -> Router 
     let skill_router = Arc::new(SkillRouter::new(skill_registry.clone()));
     // 创建 SessionManager
     let session_manager = Arc::new(SessionManager::with_db(db.clone()));
-    // 创建 Orchestrator (FSM 中控)
-    let orchestrator = Arc::new(Orchestrator::new(session_manager.clone()));
+    
+    // 创建 FSM 相关管理器
+    let workspace_state = Arc::new(WorkspaceState::new(db.clone()));
+    let effects_manager = Arc::new(
+        EffectsManager::new()
+            .with_workspace(workspace_state.clone())
+    );
+    let flow_manager = Arc::new(FlowManager::new().with_db(db.clone()));
+    let trace_logger = Arc::new(TraceLogger::new().with_db(db.clone()));
+    
+    // 创建 Orchestrator (FSM 中控) - 传入管理器
+    let orchestrator = Arc::new(Orchestrator::with_managers(
+        session_manager.clone(),
+        effects_manager.clone(),
+        flow_manager.clone(),
+    ));
+
+    // P2-2: 创建 TaskService 和 SkillExecutor
+    let task_service = Arc::new(crate::services::TaskService::new(db.clone()));
+    let skill_executor = Arc::new(RwLock::new(
+        crate::skill::executor::SkillExecutor::new(skill_registry.clone())
+            .with_effects_manager(effects_manager.clone())
+            .with_task_service(task_service.clone())
+            .with_database(db.clone())  // Phase 1: 添加数据库连接
+    ));
 
     let state = Arc::new(ApiState {
         db,
@@ -70,6 +109,12 @@ pub fn create_router(db: Arc<Database>, job_manager: Arc<JobManager>) -> Router 
         skill_router,
         session_manager,
         orchestrator,
+        effects_manager,
+        flow_manager,
+        workspace_state,
+        trace_logger,
+        task_service,
+        skill_executor,
     });
     
     // CORS 配置 - 允许本地开发
@@ -103,10 +148,9 @@ pub fn create_router(db: Arc<Database>, job_manager: Arc<JobManager>) -> Router 
         .route("/api/jobs/:id/cancel", post(cancel_job))
         .route("/api/jobs/:id/wait", post(wait_for_job))
         .route("/api/jobs/stats", get(get_job_stats))
-        // AI 路由 (AI OS 模式)
-        .route("/api/ai/chat", post(ai_chat))
-        .route("/api/ai/chat/v2", post(ai_chat_v2))  // 新版：基于 SkillRouter
-        .route("/api/ai/intent", post(ai_parse_intent))
+        // AI 路由 (AI OS 模式) - 统一使用 v2
+        .route("/api/ai/chat", post(ai_chat_v2))       // 主入口（兼容旧路径）
+        .route("/api/ai/chat/v2", post(ai_chat_v2))    // 基于 SkillRouter
         .route("/api/ai/suggestions", get(ai_suggestions))
         // Agent 路由 (模型配置、工具列表)
         .route("/api/agent/tools", get(get_agent_tools))
@@ -791,71 +835,7 @@ async fn get_job_stats(
 }
 
 // ==================== AI 处理函数 (AI OS 模式) ====================
-
-#[derive(serde::Deserialize)]
-struct AIChatRequest {
-    input: String,
-    #[serde(rename = "useLlm")]
-    use_llm: Option<bool>,
-}
-
-#[derive(serde::Serialize)]
-struct AIChatResponse {
-    success: bool,
-    message: String,
-    content: Option<String>,
-    data: Option<serde_json::Value>,
-    suggestions: Vec<String>,
-    intent: Option<serde_json::Value>,
-}
-
-/// AI 对话入口 - 解析意图并执行
-async fn ai_chat(
-    State(state): State<Arc<ApiState>>,
-    Json(request): Json<AIChatRequest>,
-) -> Json<AIChatResponse> {
-    let parser = IntentParser::new(request.use_llm.unwrap_or(true));
-    let router = IntentRouter::new();
-    
-    // 解析意图
-    let intent_result = match parser.parse(&request.input).await {
-        Ok(r) => r,
-        Err(e) => {
-            return Json(AIChatResponse {
-                success: false,
-                message: format!("解析失败: {}", e),
-                content: None,
-                data: None,
-                suggestions: vec![],
-                intent: None,
-            });
-        }
-    };
-    
-    // 执行意图
-    let exec_result = match router.execute(&intent_result.intent, Some(&*state.db)).await {
-        Ok(r) => r,
-        Err(e) => {
-            return Json(AIChatResponse {
-                success: false,
-                message: format!("执行失败: {}", e),
-                content: intent_result.suggested_response,
-                data: None,
-                suggestions: vec![],
-                intent: Some(serde_json::to_value(&intent_result.intent).unwrap_or_default()),
-            });
-        }
-    };
-    
-    Json(AIChatResponse {
-        success: exec_result.success,
-        message: exec_result.message,
-        content: intent_result.suggested_response,
-        data: exec_result.data,
-        suggestions: exec_result.suggestions,
-        intent: Some(serde_json::to_value(&intent_result.intent).unwrap_or_default()),
-    })
-}
+// 统一使用 v2 架构：SkillRouter + SkillExecutor
 
 /// AI 对话入口 V2 - 基于 SkillRouter 的新架构
 /// 
@@ -934,6 +914,13 @@ async fn ai_chat_v2(
         return handle_contextual_action(&state, &session_id, contextual_action, start).await;
     }
 
+    // ========== 新增：检查是否有待完成的意图 ==========
+    // 如果用户之前说"创建任务"，系统要求补充内容，现在用户输入了内容
+    // 则继续完成之前的意图，而不是重新进行路由
+    if let Ok(Some(pending)) = state.session_manager.get_pending_intent(&session_id).await {
+        return handle_pending_intent(&state, &session_id, &request.input, pending, start).await;
+    }
+
     // 使用 SkillRouter 进行路由
     let route_result = if use_llm {
         state.skill_router.route(&request.input).await
@@ -990,13 +977,36 @@ async fn ai_chat_v2(
                         }),
                     }
                 }
-                RouteDecision::Clarify { message, options, .. } => {
+                RouteDecision::Clarify { message, options, original_input } => {
                     // 需要澄清
                     let suggestions: Vec<String> = options
                         .iter()
                         .map(|o| o.example.clone())
                         .filter(|s| !s.is_empty())
                         .collect();
+
+                    // 检查是否是参数缺失的情况（options 为空）
+                    // 如果是，保存 pending_intent 以便下次用户输入时继续
+                    if options.is_empty() {
+                        // 从路由结果中获取技能 ID（使用最高分的候选）
+                        if let Some(top_candidate) = &result.top_candidate {
+                            // 获取技能的必填字段
+                            let missing_fields = get_skill_required_fields(&state, &top_candidate.skill_id).await;
+                            if !missing_fields.is_empty() {
+                                let pending = crate::session::PendingIntent::new(
+                                    &top_candidate.skill_id,
+                                    missing_fields,
+                                    original_input,
+                                );
+                                let _ = state.session_manager.set_pending_intent(&session_id, pending).await;
+                                tracing::info!(
+                                    "Saved pending_intent for skill: {}, session: {}",
+                                    top_candidate.skill_id,
+                                    session_id
+                                );
+                            }
+                        }
+                    }
 
                     // 添加助手消息
                     let _ = state.session_manager.add_assistant_message(&session_id, message, None).await;
@@ -1051,6 +1061,153 @@ async fn ai_chat_v2(
             list_meta: None,
             form_action: None,
         }),
+    }
+}
+
+/// 处理待完成的意图
+/// 
+/// 当用户之前触发了一个需要参数的意图（如创建任务），系统要求补充参数，
+/// 用户现在输入了补充内容，这个函数会继续完成之前的意图。
+async fn handle_pending_intent(
+    state: &Arc<ApiState>,
+    session_id: &str,
+    user_input: &str,
+    mut pending: crate::session::PendingIntent,
+    start: std::time::Instant,
+) -> Json<AIChatV2Response> {
+    tracing::info!(
+        "Handling pending_intent: skill={}, current_field={:?}, input={}",
+        pending.skill_id,
+        pending.current_field,
+        user_input
+    );
+
+    // 填充当前缺失的字段
+    if let Some(field) = pending.current_field.clone() {
+        pending.fill_argument(&field, serde_json::Value::String(user_input.to_string()));
+    }
+
+    // 检查是否还有缺失的字段
+    if !pending.is_complete() {
+        // 还有缺失字段，继续请求
+        let next_field = pending.next_field().map(|s| s.to_string()).unwrap_or_else(|| "内容".to_string());
+        let message = format!("好的，请继续提供{}", get_field_display_name(&next_field));
+        
+        // 更新 pending_intent
+        let _ = state.session_manager.set_pending_intent(session_id, pending).await;
+        
+        // 添加助手消息
+        let _ = state.session_manager.add_assistant_message(session_id, &message, None).await;
+
+        return Json(AIChatV2Response {
+            success: true,
+            message,
+            data: Some(serde_json::json!({
+                "type": "clarify",
+                "pending_field": next_field.clone(),
+            })),
+            suggestions: vec![],
+            decision: serde_json::json!({ "type": "pending_intent" }),
+            processing_time_ms: start.elapsed().as_millis() as u64,
+            session_id: session_id.to_string(),
+            list_meta: None,
+            form_action: None,
+        });
+    }
+
+    // 所有参数已收集完毕，执行技能
+    tracing::info!(
+        "Pending intent complete, executing skill: {} with args: {:?}",
+        pending.skill_id,
+        pending.collected_args
+    );
+
+    // 清除 pending_intent
+    let _ = state.session_manager.clear_pending_intent(session_id).await;
+
+    // 执行技能
+    let exec_result = execute_skill_v2_with_session(
+        state,
+        session_id,
+        &pending.skill_id,
+        pending.collected_args.clone(),
+    ).await;
+
+    match exec_result {
+        Ok((exec, list_meta)) => {
+            // 添加助手消息
+            let _ = state.session_manager.add_assistant_message(
+                session_id,
+                &exec.message,
+                Some(&pending.skill_id)
+            ).await;
+
+            // 检查是否需要返回表单动作
+            let form_action = get_form_actions_for_skill(&pending.skill_id, &exec.suggestions);
+
+            Json(AIChatV2Response {
+                success: true,
+                message: exec.message,
+                data: exec.data,
+                suggestions: exec.suggestions,
+                decision: serde_json::json!({
+                    "type": "Execute",
+                    "skill_id": pending.skill_id,
+                    "from_pending": true,
+                }),
+                processing_time_ms: start.elapsed().as_millis() as u64,
+                session_id: session_id.to_string(),
+                list_meta,
+                form_action,
+            })
+        }
+        Err(e) => {
+            let message = format!("执行失败: {}", e);
+            let _ = state.session_manager.add_assistant_message(session_id, &message, None).await;
+
+            Json(AIChatV2Response {
+                success: false,
+                message,
+                data: None,
+                suggestions: vec!["重试".to_string()],
+                decision: serde_json::json!({ "type": "error" }),
+                processing_time_ms: start.elapsed().as_millis() as u64,
+                session_id: session_id.to_string(),
+                list_meta: None,
+                form_action: None,
+            })
+        }
+    }
+}
+
+/// 获取技能的必填字段
+async fn get_skill_required_fields(state: &Arc<ApiState>, skill_id: &str) -> Vec<String> {
+    let registry = state.skill_router.registry.read().await;
+    if let Some(skill) = registry.get(skill_id, None) {
+        skill.args_schema
+            .get("required")
+            .and_then(|r| r.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        vec![]
+    }
+}
+
+/// 获取字段的显示名称
+fn get_field_display_name(field: &str) -> &str {
+    match field {
+        "title" => "任务标题",
+        "content" => "内容",
+        "description" => "描述",
+        "due_date" => "截止日期",
+        "priority" => "优先级",
+        "query" => "搜索内容",
+        _ => field,
     }
 }
 
@@ -1437,12 +1594,16 @@ fn format_timestamp(ts: i64) -> String {
 }
 
 /// 执行技能 V2
+///
+/// P1-1 重构：写操作统一走 EffectsManager
 async fn execute_skill_v2(
     state: &Arc<ApiState>,
     skill_id: &str,
     arguments: serde_json::Value,
 ) -> Result<ExecutionResult, String> {
-    // 根据 skill_id 映射到现有的执行逻辑
+    use crate::effects::{Effect, EffectOperation};
+    
+    // 读操作仍使用 IntentRouter（向后兼容）
     let intent_router = IntentRouter::new();
     
     match skill_id {
@@ -1474,29 +1635,92 @@ async fn execute_skill_v2(
             intent_router.execute(&intent, Some(&*state.db)).await
                 .map_err(|e| e.to_string())
         }
+        // P1-1: 写操作走 EffectsManager
         "builtin.create_entry" => {
             let content = arguments.get("content")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let intent = crate::intent::Intent::CreateEntry {
-                content: content.to_string(),
-                entry_type: None,
-                security_level: Some(1),
-            };
-            intent_router.execute(&intent, Some(&*state.db)).await
-                .map_err(|e| e.to_string())
+            
+            let trace_id = uuid::Uuid::new_v4().to_string();
+            let plan_id = uuid::Uuid::new_v4().to_string();
+            let session_id = "system"; // TODO: 从调用上下文获取
+            
+            let data = serde_json::json!({
+                "content": content,
+                "entry_type": "note",
+                "security_level": 1,
+            });
+            
+            let mut effect = Effect::new(
+                &plan_id,
+                &trace_id,
+                session_id,
+                EffectOperation::Create,
+                "entry",
+                data,
+            );
+            
+            match state.effects_manager.apply(&mut effect).await {
+                Ok(result) => Ok(ExecutionResult {
+                    success: true,
+                    message: result.message,
+                    data: result.data,
+                    suggestions: vec!["查看我的记录".to_string()],
+                }),
+                Err(e) => Err(e.to_string()),
+            }
         }
+        // P1-1: 写操作走 EffectsManager
         "builtin.create_task" => {
             let title = arguments.get("title")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let intent = crate::intent::Intent::ManageTask {
-                action: crate::intent::TaskAction::Create,
-                task_id: None,
-                content: Some(title.to_string()),
-            };
-            intent_router.execute(&intent, Some(&*state.db)).await
-                .map_err(|e| e.to_string())
+            let description = arguments.get("description")
+                .and_then(|v| v.as_str());
+            let priority = arguments.get("priority")
+                .and_then(|v| v.as_i64())
+                .map(|p| p as i32);
+            let due_date = arguments.get("due_date")
+                .and_then(|v| v.as_i64())
+                .or_else(|| arguments.get("due_time").and_then(|v| v.as_i64()));
+            
+            let trace_id = uuid::Uuid::new_v4().to_string();
+            let plan_id = uuid::Uuid::new_v4().to_string();
+            let session_id = "system"; // TODO: 从调用上下文获取
+            
+            let mut data = serde_json::json!({
+                "title": title,
+                "status": "pending",
+            });
+            
+            if let Some(desc) = description {
+                data["description"] = serde_json::json!(desc);
+            }
+            if let Some(p) = priority {
+                data["priority"] = serde_json::json!(p);
+            }
+            if let Some(dd) = due_date {
+                data["due_date"] = serde_json::json!(dd);
+            }
+            
+            let mut effect = Effect::new(
+                &plan_id,
+                &trace_id,
+                session_id,
+                EffectOperation::Create,
+                "task",
+                data,
+            );
+            
+            match state.effects_manager.apply(&mut effect).await {
+                Ok(result) => Ok(ExecutionResult {
+                    success: true,
+                    message: format!("✅ 已创建任务「{}」", title),
+                    data: result.data,
+                    suggestions: vec!["查看我的任务".to_string(), "创建另一个任务".to_string()],
+                }),
+                Err(e) => Err(e.to_string()),
+            }
         }
         "builtin.help" => {
             // 从 SkillRegistry 生成帮助信息
@@ -1602,8 +1826,11 @@ async fn execute_skill_v2_with_session(
                 let total = data.get("total").and_then(|t| t.as_i64()).unwrap_or(tasks.len() as i64);
                 let items: Vec<ListItem> = tasks.iter().enumerate().filter_map(|(i, t)| {
                     let id = t.get("id").and_then(|v| v.as_str())?;
-                    let content = t.get("content").and_then(|v| v.as_str()).unwrap_or("无标题");
-                    Some(ListItem::new(i + 1, id, content, "task"))
+                    // 优先使用 title 字段，兼容 content 字段
+                    let title = t.get("title").and_then(|v| v.as_str())
+                        .or_else(|| t.get("content").and_then(|v| v.as_str()))
+                        .unwrap_or("无标题");
+                    Some(ListItem::new(i + 1, id, title, "task"))
                 }).collect();
                 
                 if !items.is_empty() {
@@ -1672,24 +1899,6 @@ async fn handle_chat_v2(message: &str) -> String {
             "抱歉，AI 服务暂不可用。请确保已配置 API Key。".to_string()
         }
     }
-}
-
-#[derive(serde::Deserialize)]
-struct AIIntentRequest {
-    input: String,
-    #[serde(rename = "useLlm")]
-    use_llm: Option<bool>,
-}
-
-/// 仅解析意图（不执行）
-async fn ai_parse_intent(
-    Json(request): Json<AIIntentRequest>,
-) -> Result<Json<IntentResult>, (StatusCode, String)> {
-    let parser = IntentParser::new(request.use_llm.unwrap_or(true));
-    
-    parser.parse(&request.input).await
-        .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// 获取快捷建议
@@ -1859,7 +2068,8 @@ async fn execute_skill(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<ExecuteSkillRequest>,
 ) -> Result<Json<SkillResult>, (StatusCode, String)> {
-    let executor = SkillExecutor::new(state.skill_registry.clone());
+    // Phase 1: 使用已配置的 SkillExecutor
+    let executor = state.skill_executor.read().await;
     let mut trace = TraceContext::new();
     if let Some(tid) = request.trace_id {
         trace.trace_id = tid;
@@ -1895,7 +2105,8 @@ async fn recognize_and_execute(
     Json(request): Json<RunSkillRequest>,
 ) -> Result<Json<SkillResult>, (StatusCode, String)> {
     let recognizer = AIIntentRecognizer::new(state.skill_registry.clone());
-    let executor = SkillExecutor::new(state.skill_registry.clone());
+    // Phase 1: 使用已配置的 SkillExecutor
+    let executor = state.skill_executor.read().await;
     let mut trace = TraceContext::new();
     
     // 识别意图

@@ -61,6 +61,10 @@ pub struct TaskListQuery {
     #[serde(rename = "securityLevel")]
     pub security_level: Option<u8>,
     pub tags: Option<Vec<String>>,
+    /// 分页：每页数量
+    pub limit: Option<i64>,
+    /// 分页：偏移量
+    pub offset: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

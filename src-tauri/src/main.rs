@@ -37,6 +37,13 @@ mod intent_v2;
 mod flow;
 mod effects;
 mod workspace;
+mod trace;
+
+// 最优美架构 - 单入口 + 强类型 Plan + 读写隔离
+mod planner;
+
+// 服务层 - 统一业务抽象
+mod services;
 
 use std::sync::Arc;
 use tauri::{Manager, Emitter};
@@ -136,6 +143,31 @@ fn main() {
             app.manage(skill_state);
             tracing::info!("Skill System initialized");
             
+            // 初始化 FSM 系统
+            let session_manager = Arc::new(session::SessionManager::with_db(db_arc.clone()));
+            let workspace_state = Arc::new(workspace::WorkspaceState::new(db_arc.clone()));
+            let effects_manager = Arc::new(
+                effects::EffectsManager::new()
+                    .with_workspace(workspace_state.clone())
+            );
+            let flow_manager = Arc::new(flow::FlowManager::new().with_db(db_arc.clone()));
+            let trace_logger = Arc::new(trace::TraceLogger::new().with_db(db_arc.clone()));
+            let orchestrator = Arc::new(conversation::Orchestrator::with_managers(
+                session_manager.clone(),
+                effects_manager.clone(),
+                flow_manager.clone(),
+            ));
+            
+            let fsm_state = commands::fsm::FsmState::new(
+                orchestrator,
+                effects_manager,
+                flow_manager,
+                trace_logger,
+                session_manager,
+            );
+            app.manage(fsm_state);
+            tracing::info!("FSM System initialized");
+            
             // 注册全局快捷键
             setup_global_shortcuts(app)?;
 
@@ -198,6 +230,14 @@ fn main() {
             commands::skill::set_skill_enabled,
             commands::skill::generate_skill_prompt,
             commands::skill::get_skill_stats,
+            // FSM 状态机命令
+            commands::fsm::fsm_process,
+            commands::fsm::fsm_get_state,
+            commands::fsm::fsm_cancel_flow,
+            commands::fsm::fsm_step_back,
+            commands::fsm::fsm_confirm_effects,
+            commands::fsm::fsm_get_audit_log,
+            commands::fsm::fsm_trace_stats,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

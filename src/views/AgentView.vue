@@ -3,6 +3,7 @@ import { ref, computed, nextTick, onMounted, watch } from 'vue'
 import { useLLMStore } from '@/stores/llm'
 import { LoadingSpinner, DynamicFormModal } from '@/components/common'
 import type { FormSchema } from '@/types/skill'
+import type { FormSubmitResult } from '@/components/common/DynamicFormModal.vue'
 
 const llmStore = useLLMStore()
 
@@ -86,10 +87,41 @@ function handleSuggestionClick(suggestion: string) {
 }
 
 // 处理表单提交
-async function handleFormSubmit(data: Record<string, unknown>) {
-  console.log('[AgentView] Form submitted:', data)
-  // 刷新消息列表
-  await llmStore.send(`已完成操作`)
+async function handleFormSubmit(result: FormSubmitResult) {
+  console.log('[AgentView] Form submitted with result:', result)
+  
+  // P2-3: 使用真实执行结果刷新上下文
+  // 添加一条包含真实数据的助手消息
+  const messageContent = result.message || '操作已完成'
+  
+  // 直接添加助手消息，包含真实的返回数据
+  llmStore.addMessage({
+    id: crypto.randomUUID(),
+    role: 'assistant',
+    content: messageContent,
+    timestamp: Date.now(),
+    data: result.data,
+    suggestions: generateFollowUpSuggestions(result),
+  })
+}
+
+// P2-3: 根据执行结果生成后续建议
+function generateFollowUpSuggestions(result: FormSubmitResult): string[] {
+  const suggestions: string[] = []
+  
+  if (result.data) {
+    // 根据返回数据类型生成建议
+    if (result.data.task_id) {
+      suggestions.push('查看任务列表', '设置提醒', '添加子任务')
+    } else if (result.data.entry_id) {
+      suggestions.push('查看所有记录', '搜索相关内容')
+    } else {
+      suggestions.push('继续操作')
+    }
+  }
+  
+  suggestions.push('还有什么可以帮您？')
+  return suggestions
 }
 
 // 关闭表单

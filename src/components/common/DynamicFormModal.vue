@@ -4,8 +4,8 @@
  * 
  * 根据后端返回的 FormSchema 动态渲染表单
  */
-import { ref, computed, watch } from 'vue'
-import type { FormSchema, FormField, FieldType } from '@/types/skill'
+import { ref, watch } from 'vue'
+import type { FormSchema, FieldType } from '@/types/skill'
 import { invoke } from '@/api/bridge'
 
 const props = defineProps<{
@@ -15,20 +15,31 @@ const props = defineProps<{
   schema: FormSchema | null
 }>()
 
+/** 表单提交结果 */
+export interface FormSubmitResult {
+  success: boolean
+  message: string
+  data?: Record<string, unknown>
+  formData: Record<string, unknown>
+}
+
 const emit = defineEmits<{
   (e: 'close'): void
-  (e: 'submit', data: Record<string, unknown>): void
+  (e: 'submit', result: FormSubmitResult): void
 }>()
 
+// 表单数据类型
+type FormDataValue = string | number | boolean | null
+
 // 表单数据
-const formData = ref<Record<string, unknown>>({})
+const formData = ref<Record<string, FormDataValue>>({})
 const errors = ref<Record<string, string>>({})
 const submitting = ref(false)
 
 // 初始化表单数据
 watch(() => props.schema, (schema) => {
   if (schema) {
-    const data: Record<string, unknown> = {}
+    const data: Record<string, FormDataValue> = {}
     schema.fields.forEach(field => {
       data[field.name] = field.default_value ?? ''
     })
@@ -95,7 +106,13 @@ async function handleSubmit() {
     })
     
     if (result.success) {
-      emit('submit', formData.value)
+      // P2-3: 发出包含真实执行结果的事件
+      emit('submit', {
+        success: true,
+        message: result.message,
+        data: result.data,
+        formData: { ...formData.value } as Record<string, unknown>,
+      })
       emit('close')
     } else {
       // 显示错误
@@ -188,7 +205,8 @@ function getInputType(fieldType: FieldType): string {
               <textarea
                 v-else-if="field.field_type === 'textarea'"
                 :id="field.name"
-                v-model="formData[field.name]"
+                :value="String(formData[field.name] ?? '')"
+                @input="formData[field.name] = ($event.target as HTMLTextAreaElement).value"
                 :placeholder="field.placeholder"
                 :disabled="submitting"
                 rows="3"

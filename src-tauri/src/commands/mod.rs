@@ -14,6 +14,7 @@
 //! - intent: 意图识别和执行 (AI OS)
 //! - agent: Agent 工具和模型配置
 //! - skill: Skill 系统 (新一代意图识别和执行)
+//! - fsm: FSM 状态机 (对话状态管理)
 
 pub mod entry;
 pub mod task;
@@ -25,4 +26,5 @@ pub mod job;
 pub mod intent;
 pub mod agent;
 pub mod skill;
+pub mod fsm;
 

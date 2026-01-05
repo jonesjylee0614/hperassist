@@ -32,12 +32,67 @@ pub enum ParsedResponse {
     },
 }
 
+/// 简化的解析结果（用于 API 调用）
+#[derive(Debug, Clone)]
+pub struct SimpleParsedResponse {
+    /// 提取的槽位
+    pub extracted_slots: std::collections::HashMap<String, String>,
+    /// 置信度
+    pub confidence: f32,
+    /// 是否是确认
+    pub is_confirm: bool,
+    /// 是否是取消
+    pub is_cancel: bool,
+}
+
 /// 回复解析器
 pub struct ResponseParser;
 
 impl ResponseParser {
-    /// 解析用户回复
-    pub fn parse(
+    /// 简化解析（用于 API 调用）
+    pub fn parse(input: &str, selected_option: Option<usize>) -> SimpleParsedResponse {
+        let input_lower = input.trim().to_lowercase();
+        
+        // 检查确认/取消
+        if Self::is_confirm(&input_lower) {
+            return SimpleParsedResponse {
+                extracted_slots: std::collections::HashMap::new(),
+                confidence: 1.0,
+                is_confirm: true,
+                is_cancel: false,
+            };
+        }
+        
+        if Self::is_cancel(&input_lower) {
+            return SimpleParsedResponse {
+                extracted_slots: std::collections::HashMap::new(),
+                confidence: 1.0,
+                is_confirm: false,
+                is_cancel: true,
+            };
+        }
+        
+        // 如果有选项索引，记录选择
+        let mut slots = std::collections::HashMap::new();
+        if let Some(idx) = selected_option {
+            slots.insert("selected_option".to_string(), idx.to_string());
+        }
+        
+        // 将输入作为内容槽位
+        if !input.trim().is_empty() {
+            slots.insert("content".to_string(), input.trim().to_string());
+        }
+        
+        SimpleParsedResponse {
+            extracted_slots: slots,
+            confidence: 0.8,
+            is_confirm: false,
+            is_cancel: false,
+        }
+    }
+    
+    /// 解析用户回复（带完整上下文）
+    pub fn parse_with_context(
         input: &str,
         context: &ClarificationRequest,
     ) -> ParsedResponse {
@@ -311,7 +366,7 @@ mod tests {
     fn test_match_option_exact() {
         let context = make_context();
         
-        let result = ResponseParser::parse("创建任务", &context);
+        let result = ResponseParser::parse_with_context("创建任务", &context);
         assert!(matches!(result, ParsedResponse::Selection { value, .. } if value == "task"));
     }
 
@@ -319,7 +374,7 @@ mod tests {
     fn test_match_option_value() {
         let context = make_context();
         
-        let result = ResponseParser::parse("task", &context);
+        let result = ResponseParser::parse_with_context("task", &context);
         assert!(matches!(result, ParsedResponse::Selection { value, .. } if value == "task"));
     }
 
@@ -327,10 +382,10 @@ mod tests {
     fn test_number_selection() {
         let context = make_context();
         
-        let result = ResponseParser::parse("1", &context);
+        let result = ResponseParser::parse_with_context("1", &context);
         assert!(matches!(result, ParsedResponse::Selection { value, .. } if value == "task"));
 
-        let result = ResponseParser::parse("2", &context);
+        let result = ResponseParser::parse_with_context("2", &context);
         assert!(matches!(result, ParsedResponse::Selection { value, .. } if value == "note"));
     }
 
@@ -338,10 +393,10 @@ mod tests {
     fn test_chinese_number_selection() {
         let context = make_context();
         
-        let result = ResponseParser::parse("一", &context);
+        let result = ResponseParser::parse_with_context("一", &context);
         assert!(matches!(result, ParsedResponse::Selection { value, .. } if value == "task"));
 
-        let result = ResponseParser::parse("第二个", &context);
+        let result = ResponseParser::parse_with_context("第二个", &context);
         assert!(matches!(result, ParsedResponse::Selection { value, .. } if value == "note"));
     }
 
@@ -349,13 +404,13 @@ mod tests {
     fn test_confirm_cancel() {
         let context = make_context();
         
-        let result = ResponseParser::parse("是", &context);
+        let result = ResponseParser::parse_with_context("是", &context);
         assert!(matches!(result, ParsedResponse::Confirm));
 
-        let result = ResponseParser::parse("取消", &context);
+        let result = ResponseParser::parse_with_context("取消", &context);
         assert!(matches!(result, ParsedResponse::Cancel));
 
-        let result = ResponseParser::parse("算了", &context);
+        let result = ResponseParser::parse_with_context("算了", &context);
         assert!(matches!(result, ParsedResponse::Cancel));
     }
 
@@ -363,7 +418,7 @@ mod tests {
     fn test_modify() {
         let context = make_context();
         
-        let result = ResponseParser::parse("改成明天", &context);
+        let result = ResponseParser::parse_with_context("改成明天", &context);
         assert!(matches!(result, ParsedResponse::Modify { new_value: Some(v), .. } if v == "明天"));
     }
 
@@ -376,8 +431,21 @@ mod tests {
             timeout_action: ClarificationTimeout::Cancel,
         };
         
-        let result = ResponseParser::parse("明天下午3点", &context);
+        let result = ResponseParser::parse_with_context("明天下午3点", &context);
         assert!(matches!(result, ParsedResponse::SlotFill { slot_name, .. } if slot_name == "due_time"));
+    }
+    
+    #[test]
+    fn test_simple_parse() {
+        let result = ResponseParser::parse("是", None);
+        assert!(result.is_confirm);
+        
+        let result = ResponseParser::parse("取消", None);
+        assert!(result.is_cancel);
+        
+        let result = ResponseParser::parse("测试内容", Some(1));
+        assert!(result.extracted_slots.contains_key("content"));
+        assert!(result.extracted_slots.contains_key("selected_option"));
     }
 }
 

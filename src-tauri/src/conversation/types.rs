@@ -52,9 +52,11 @@ pub enum IntentDomain {
     Task,     // 任务
     Calendar, // 日历
     Note,     // 记录
+    Entry,    // 记录/条目（通用）
     Search,   // 检索
     Device,   // 设备/设置
     Chat,     // 闲聊/问答
+    System,   // 系统操作
     Unknown,  // 未知
 }
 
@@ -131,6 +133,10 @@ pub enum SlotSource {
     Inferred,
     /// 用户确认
     UserConfirmed,
+    /// 用户直接输入
+    UserInput,
+    /// 通过澄清获得
+    Clarified,
 }
 
 /// 槽位值

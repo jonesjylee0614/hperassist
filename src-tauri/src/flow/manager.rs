@@ -112,6 +112,34 @@ impl FlowManager {
         Ok(flow)
     }
 
+    /// P2-1: 创建带 pending_plan 的 Flow（用于 v3 Clarify 续接）
+    pub async fn create_pending_plan_flow(
+        &self,
+        session_id: &str,
+        pending_plan_json: &str,
+    ) -> AppResult<FlowState> {
+        // 检查是否已有活跃 Flow
+        if let Some(active) = self.get_active_flow(session_id).await? {
+            self.cancel_flow(&active.flow_id).await?;
+        }
+
+        let trace_id = uuid::Uuid::new_v4().to_string();
+        let mut flow = FlowState::new(session_id, &trace_id, FlowType::Confirmation);
+        flow.pending_plan = Some(pending_plan_json.to_string());
+        flow.status = FlowStatus::Paused; // 暂停等待用户输入
+        flow.extend_expiry(self.config.default_ttl_minutes);
+
+        self.save_flow(&flow).await?;
+
+        tracing::info!(
+            "Created pending_plan flow {} for session {}",
+            flow.flow_id,
+            session_id
+        );
+
+        Ok(flow)
+    }
+
     /// 获取 Flow
     pub async fn get_flow(&self, flow_id: &str) -> AppResult<FlowState> {
         let flows = self.flows.read().await;
