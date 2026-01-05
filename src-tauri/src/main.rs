@@ -247,10 +247,9 @@ fn main() {
 fn setup_global_shortcuts(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     
-    // AI Command 快捷键: Super+Space (Win+Space)
-    // 注意：Win+Space 在某些系统上可能被占用（如输入法切换）
-    // 备选：Ctrl+Shift+Space
-    let ai_command_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
+    // AI Command 快捷键: Alt+Space
+    // 这是一个常见的启动器快捷键，类似 Alfred/Raycast
+    let ai_command_shortcut = Shortcut::new(Some(Modifiers::ALT), Code::Space);
     
     // 尝试注册快捷键
     match app.global_shortcut().on_shortcut(ai_command_shortcut, move |_app, shortcut, event| {
@@ -260,7 +259,7 @@ fn setup_global_shortcuts(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
         }
     }) {
         Ok(_) => {
-            tracing::info!("Global shortcuts registered: Ctrl+Shift+Space for AI Command");
+            tracing::info!("Global shortcuts registered: Alt+Space for AI Command");
         }
         Err(e) => {
             tracing::warn!("Failed to register global shortcut: {}. AI Command can still be toggled via API.", e);

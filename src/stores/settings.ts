@@ -41,7 +41,7 @@ export interface AppSettings {
 const defaultSettings: AppSettings = {
   language: 'zh-CN',
   fontSize: 'medium',
-  globalHotkey: 'Super+Space',
+  globalHotkey: 'Alt+Space',
   launcherHotkey: 'Ctrl+Shift+L',
   startOnBoot: false,
   minimizeToTray: true,
