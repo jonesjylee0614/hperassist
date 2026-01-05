@@ -39,9 +39,6 @@ mod effects;
 mod workspace;
 mod trace;
 
-// 最优美架构 - 单入口 + 强类型 Plan + 读写隔离
-mod planner;
-
 // 服务层 - 统一业务抽象
 mod services;
 

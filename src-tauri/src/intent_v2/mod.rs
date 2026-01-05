@@ -9,7 +9,6 @@ mod classifier;
 mod slot_extractor;
 mod prompt_templates;
 
-pub use classifier::*;
-pub use slot_extractor::*;
-pub use prompt_templates::*;
+pub use classifier::IntentClassifierV2;
+pub use prompt_templates::SlotExtractPrompt;
 

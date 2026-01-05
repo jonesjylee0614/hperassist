@@ -4,5 +4,5 @@
 
 pub mod fsm_routes;
 
-pub use fsm_routes::*;
+pub use fsm_routes::fsm_routes;
 

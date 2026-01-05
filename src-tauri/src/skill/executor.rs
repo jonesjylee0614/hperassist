@@ -23,7 +23,6 @@ use crate::policy::actions::PolicyAction;
 use crate::security::SecurityLevel;
 use crate::effects::{Effect, EffectOperation, EffectsManager};
 use crate::services::TaskService;
-use crate::intent::ExecutionResult;
 
 /// Skill 执行函数类型（旧版，保持向后兼容）
 pub type SkillHandlerFn = Box<dyn Fn(&SkillCall) -> AppResult<serde_json::Value> + Send + Sync>;

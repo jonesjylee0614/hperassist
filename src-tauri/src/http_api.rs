@@ -2121,7 +2121,6 @@ async fn get_recommended_model(
 
 use crate::skill::types::{SkillBrief, SkillMatch, SkillResult, SkillCall, CallerContext};
 use crate::skill::recognizer::AIIntentRecognizer;
-use crate::skill::executor::SkillExecutor;
 use crate::skill::trace::TraceContext;
 
 #[derive(serde::Deserialize)]

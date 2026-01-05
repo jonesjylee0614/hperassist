@@ -7,6 +7,5 @@
 mod state;
 mod adapters;
 
-pub use state::*;
-pub use adapters::*;
+pub use state::WorkspaceState;
 

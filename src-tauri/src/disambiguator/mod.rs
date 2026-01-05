@@ -10,6 +10,6 @@ mod response_parser;
 mod strategy;
 
 pub use question_generator::*;
-pub use response_parser::{ParsedResponse, ResponseParser, SimpleParsedResponse};
+pub use response_parser::ResponseParser;
 pub use strategy::*;
 
